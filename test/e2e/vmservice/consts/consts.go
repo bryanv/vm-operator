@@ -102,4 +102,10 @@ const (
 
 	// BringYourOwnNetworkInterfaceCapabilityName gates externally managed NICs.
 	BringYourOwnNetworkInterfaceCapabilityName = "supports_vm_service_byo_network_interface"
+
+	// NetworkHotPlugCapabilityName gates network interface hot plug and
+	// keeping network interface changes from re-running LinuxPrep/Sysprep
+	// customization; must match
+	// pkg/config/capabilities.CapabilityKeyVMServiceNetworkHotPlug.
+	NetworkHotPlugCapabilityName = "supports_VM_service_network_hot_plug"
 )

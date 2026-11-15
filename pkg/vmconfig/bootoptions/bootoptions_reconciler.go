@@ -7,6 +7,7 @@ package bootoptions
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25"
@@ -16,7 +17,6 @@ import (
 
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
-	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
 	pkglog "github.com/vmware-tanzu/vm-operator/pkg/log"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	"github.com/vmware-tanzu/vm-operator/pkg/util/ptr"
@@ -153,7 +153,11 @@ func reconcileBootOrder(
 	allDisks := devices.SelectByType((*vimtypes.VirtualDisk)(nil))
 	allCdrom := devices.SelectByType((*vimtypes.VirtualCdrom)(nil))
 
-	var bootOrder []vimtypes.BaseVirtualMachineBootOptionsBootableDevice
+	var (
+		bootOrder       []vimtypes.BaseVirtualMachineBootOptionsBootableDevice
+		networkInfo     *network.Info
+		networkObserved bool
+	)
 	for _, bd := range vmBootOptions.BootOrder {
 		switch bd.Type {
 		case vmopv1.VirtualMachineBootOptionsBootableDiskDevice:
@@ -216,80 +220,29 @@ func reconcileBootOrder(
 			if vm.Spec.Network == nil {
 				return nil, fmt.Errorf("spec.network is not defined for VM %q", vm.NamespacedName())
 			}
-			// Get list of Network Interfaces from vm.spec.network.interfaces
-			// and search for interface with matching name and get its index.
-			ifaceIdx := -1
-			for i, iface := range vm.Spec.Network.Interfaces {
-				if iface.Name == bd.Name {
-					ifaceIdx = i
-					break
-				}
-			}
+			// Search vm.spec.network.interfaces for the interface with a
+			// matching name.
+			if !slices.ContainsFunc(vm.Spec.Network.Interfaces,
+				func(iface vmopv1.VirtualMachineNetworkInterfaceSpec) bool {
+					return iface.Name == bd.Name
+				}) {
 
-			if ifaceIdx == -1 {
 				return nil, fmt.Errorf("unable to locate a network interface matching name %q in spec.network", bd.Name)
 			}
 
-			logger := pkglog.FromContextOrDefault(ctx)
-			vmCtx := pkgctx.VirtualMachineContext{
-				Context: ctx,
-				Logger:  logger,
-				VM:      vm,
+			// Observe at most once per call, and only when the boot order names
+			// a network device.
+			if !networkObserved {
+				networkInfo = network.ObservedInfo(ctx, k8sClient, vm, moVM)
+				networkObserved = true
 			}
 
-			// Get map which maps device keys to index in vm.spec.network.interfaces.
-			// Boot-order device selection must use the authoritative exact-only map
-			// only: the second (name-resolution) return may carry relaxed fallback
-			// entries for numbered interfaces and must never point boot at hardware.
-			networkDeviceKeysToSpecIdx, _ := network.MapEthernetDevicesToSpecIdx(vmCtx, k8sClient, moVM)
-
-			// Search map for index matching the one found above. If found, then we
-			// have our target deviceKey. We can then append the correct
-			// VirtualMachineBootOptionsBootableEthernetDevice to bootOrder.
-			var bed *vimtypes.VirtualMachineBootOptionsBootableEthernetDevice
-			for deviceKey, specIdx := range networkDeviceKeysToSpecIdx {
-				if specIdx == ifaceIdx {
-					bed = &vimtypes.VirtualMachineBootOptionsBootableEthernetDevice{
-						DeviceKey: deviceKey,
-					}
-					break
-				}
+			bed, ok, err := networkBootDevice(ctx, networkInfo, bd.Name)
+			if err != nil {
+				return nil, err
 			}
-
-			if bed == nil {
-				// G13/I15: an interface carrying a unit number (feature enabled)
-				// resolves only at its declared slot (MapEthernetDevicesToSpecIdx
-				// is exact-only for numbered interfaces), so a miss means the
-				// declared slot holds no device yet. That happens for an
-				// interface added while the VM is powered on (admitted, but its
-				// device is not added until the next power-off), during the
-				// powered-off reconcile that adds or renumbers the device (this
-				// runs against the pre-Reconfigure hardware), and for a numbered
-				// interface backed by an SR-IOV card (outside the unit-number
-				// band until SR-IOV support lands): treat it as not-yet-converged by
-				// skipping this boot-order entry — leaving the rest of the boot
-				// order intact — rather than failing every reconcile for the
-				// whole window. The steady-state divergence is already surfaced
-				// by the T036 VirtualMachineHardwareNICsVerified condition; no
-				// boot-options-specific Event or condition is added here.
-				//
-				// An UN-numbered interface's miss is not explainable by an
-				// in-flight unitNumber change (it resolves via CR/zip fallback
-				// exactly as before this feature), so it remains a hard error:
-				// its device should exist, and booting an entry that cannot be
-				// located is a real configuration problem.
-				if u := vmopv1util.NICInterfaceUnitNumber(
-					&vm.Spec.Network.Interfaces[ifaceIdx],
-					pkgcfg.FromContext(ctx).Features.VMNetworkUnitNumbers); u != nil {
-
-					pkglog.FromContextOrDefault(ctx).V(4).Info(
-						"Skipping boot order entry: no device at the interface's declared unit number yet",
-						"interface", bd.Name,
-						"unitNumber", *u)
-					continue
-				}
-
-				return nil, fmt.Errorf("unable to locate network interface matching name %q", bd.Name)
+			if !ok {
+				continue
 			}
 			bootOrder = append(bootOrder, bed)
 		case vmopv1.VirtualMachineBootOptionsBootableCDRomDevice:
@@ -306,4 +259,49 @@ func reconcileBootOrder(
 	}
 
 	return bootOrder, nil
+}
+
+// networkBootDevice returns the bootable Ethernet device for the named
+// interface from the shared hardware match, so network boot uses the same card
+// that status and device reconciliation attribute to the interface.
+//
+// When VMNetworkUnitNumbers is enabled, a numbered interface is matched only
+// by its exact unit number. If no card is at that unit number yet, for example
+// because a unit number change has not been applied, the interface gets no
+// boot order entry rather than another interface's card, and the second
+// result is false. Any other interface without a card is an error.
+func networkBootDevice(
+	ctx context.Context,
+	info *network.Info,
+	name string) (*vimtypes.VirtualMachineBootOptionsBootableEthernetDevice, bool, error) {
+
+	if info != nil {
+		for _, iface := range info.Interfaces {
+			if iface.Spec.Name != name {
+				continue
+			}
+
+			// A numbered miss may adopt an SR-IOV card for MAC assignment.
+			// Boot selection still requires an exact slot.
+			unit := vmopv1util.NICInterfaceUnitNumber(&iface.Spec, pkgcfg.FromContext(ctx).Features.VMNetworkUnitNumbers)
+			exact := iface.Match.Kind == network.MatchUnitNumber || iface.Match.Kind == network.MatchRestored
+			if network.IsClaim(iface.Match.Kind) && (unit == nil || exact) {
+				return &vimtypes.VirtualMachineBootOptionsBootableEthernetDevice{
+					DeviceKey: iface.Match.AdapterKey,
+				}, true, nil
+			}
+
+			if unit != nil {
+				pkglog.FromContextOrDefault(ctx).Info(
+					"Skipping network boot device because no Ethernet card is at the interface's unit number",
+					"interface", name,
+					"unitNumber", *unit)
+				return nil, false, nil
+			}
+
+			break
+		}
+	}
+
+	return nil, false, fmt.Errorf("unable to locate network interface matching name %q", name)
 }

@@ -654,3 +654,62 @@ func findMatchingEthCardNamed(
 
 	return -1
 }
+
+// ObservedInfo returns a matched network observation of vm and moVM. It
+// returns the Observed snapshot of the ReconcileState in ctx when that
+// snapshot was computed from the same inputs, i.e. its ObservationIdentity
+// equals the identity of vm and moVM. Otherwise, for example when a later
+// step changed spec.network.interfaces or there is no ReconcileState in ctx,
+// it observes and matches anew with Observe. The returned snapshot must be
+// treated as read-only. It returns nil when moVM has no config.
+func ObservedInfo(
+	ctx context.Context,
+	client ctrlclient.Client,
+	vm *vmopv1.VirtualMachine,
+	moVM mo.VirtualMachine) *Info {
+
+	if moVM.Config == nil {
+		return nil
+	}
+
+	if st, ok := FromContext(ctx); ok && st.Observed != nil &&
+		st.Observed.Identity == observationIdentity(vm, moVM) {
+
+		return st.Observed
+	}
+
+	return Observe(ctx, ObserveInput{
+		Client: client,
+		VM:     vm,
+		MoVM:   moVM,
+	})
+}
+
+// IsClaim returns true when the match kind claims an adapter, i.e. the
+// Match's AdapterKey identifies the interface's adapter.
+func IsClaim(kind MatchKind) bool {
+	switch kind {
+	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchOrphan, MatchPositional:
+		return true
+	case MatchNone, MatchAmbiguous:
+	}
+	return false
+}
+
+// DeviceKeyToSpecIdx returns the device key of each claimed adapter mapped to
+// the index of the interface that claims it. Interfaces whose match does not
+// claim an adapter, i.e. MatchNone and MatchAmbiguous, have no entry. It
+// returns nil when info is nil.
+func DeviceKeyToSpecIdx(info *Info) map[int32]int {
+	if info == nil {
+		return nil
+	}
+
+	out := make(map[int32]int, len(info.Interfaces))
+	for i, iface := range info.Interfaces {
+		if IsClaim(iface.Match.Kind) {
+			out[iface.Match.AdapterKey] = i
+		}
+	}
+	return out
+}

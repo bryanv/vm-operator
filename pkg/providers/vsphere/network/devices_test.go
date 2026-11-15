@@ -5,6 +5,7 @@
 package network_test
 
 import (
+	"context"
 	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -871,9 +872,16 @@ var _ = Describe("MapEthernetDevicesToSpecIdx", func() {
 	})
 })
 
-func legacyMapping(vmCtx pkgctx.VirtualMachineContext, client ctrlclient.Client, vmMO mo.VirtualMachine) map[int32]int {
-	result, _ := network.MapEthernetDevicesToSpecIdx(vmCtx, client, vmMO)
-	return result
+func sharedMapping(
+	vmCtx pkgctx.VirtualMachineContext,
+	client ctrlclient.Client,
+	vmMO mo.VirtualMachine) map[int32]int {
+
+	if vmCtx.VM.Spec.Network == nil || vmMO.Config == nil || vmMO.Config.Hardware.Device == nil {
+		return nil
+	}
+
+	return network.DeviceKeyToSpecIdx(network.ObservedInfo(vmCtx, client, vmCtx.VM, vmMO))
 }
 
 const (
@@ -883,7 +891,7 @@ const (
 )
 
 // Characterization (spec 021 T012): pins pre-restructuring behavior.
-var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
+var _ = Describe("Shared NIC mapping characterization", func() {
 
 	const (
 		vmName    = charVMName
@@ -943,7 +951,7 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 	})
 
 	JustBeforeEach(func() {
-		devKeyToIdx = legacyMapping(
+		devKeyToIdx = sharedMapping(
 			vmCtx,
 			builder.NewFakeClient(initObjs...),
 			mo.VirtualMachine{
@@ -955,13 +963,13 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 
 	It("returns nil when the VM has no network spec", func() {
 		vmCtx.VM.Spec.Network = nil
-		Expect(legacyMapping(vmCtx, builder.NewFakeClient(), mo.VirtualMachine{
+		Expect(sharedMapping(vmCtx, builder.NewFakeClient(), mo.VirtualMachine{
 			Config: &vimtypes.VirtualMachineConfigInfo{},
 		})).To(BeNil())
 	})
 
 	It("returns nil when the VM has no config", func() {
-		Expect(legacyMapping(vmCtx, builder.NewFakeClient(), mo.VirtualMachine{})).To(BeNil())
+		Expect(sharedMapping(vmCtx, builder.NewFakeClient(), mo.VirtualMachine{})).To(BeNil())
 	})
 
 	Context("MutableNetworks is disabled (positional zip)", func() {
@@ -979,7 +987,7 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				}
 				vmCtx.VM.Spec.Network.Interfaces = interfaces(numInterfaces)
 
-				devKeyToIdx = legacyMapping(
+				devKeyToIdx = sharedMapping(
 					vmCtx,
 					builder.NewFakeClient(),
 					mo.VirtualMachine{
@@ -1052,11 +1060,13 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 			})
 		})
 
-		// TODAY: unit numbers are not consulted. Spec 008 T020 (and spec 021
-		// T014's Match) are expected to change this to exact-number matching
-		// where a numbered miss gets no entry. Unlike the rest of this file,
-		// this case is intentionally expected to be updated by that work.
-		When("TODAY: VMNetworkUnitNumbers is enabled and interfaces declare unit numbers", func() {
+		// Spec 021 T018: this case was "TODAY: ignores the unit numbers and
+		// zips by position". sharedMapping derives from the
+		// shared match, which matches a numbered interface by its exact unit
+		// number only (spec 008 G11). eth0 (unit 8) claims the card at unit 8;
+		// eth1 (unit 9) has no card at its unit number, so it gets no entry and
+		// the card at unit 7 is not handed to it.
+		When("Spec 021 T018: VMNetworkUnitNumbers is enabled and interfaces declare unit numbers", func() {
 			BeforeEach(func() {
 				pkgcfg.SetContext(vmCtx, func(config *pkgcfg.Config) {
 					config.Features.VMNetworkUnitNumbers = true
@@ -1070,8 +1080,8 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				vmCtx.VM.Spec.Network.Interfaces[1].UnitNumber = ptr.To(int32(9))
 			})
 
-			It("TODAY: ignores the unit numbers and zips by position", func() {
-				Expect(devKeyToIdx).To(Equal(map[int32]int{4000: 0, 4001: 1}))
+			It("Spec 021 T018: matches numbered interfaces by exact unit number only", func() {
+				Expect(devKeyToIdx).To(Equal(map[int32]int{4001: 0}))
 			})
 		})
 	})
@@ -1122,7 +1132,7 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 					},
 				}
 
-				devKeyToIdx = legacyMapping(
+				devKeyToIdx = sharedMapping(
 					vmCtx,
 					builder.NewFakeClient(newCR()),
 					mo.VirtualMachine{
@@ -1138,6 +1148,15 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				}
 			},
 
+			// Spec 021 T018: sharedMapping derives from the
+			// shared match. Where the CR's reported attachment does not match
+			// the card, there is no identity claim, but the one unnumbered
+			// interface still claims the one card through the shared
+			// positional fallback (spec 021 Q5), which applies with
+			// MutableNetworks too. The entries prefixed "Spec 021 T018:" were
+			// "false" (no mapping) before; the identity predicate itself is
+			// covered by the FindMatchingEthCard and MatchInterfaces tests.
+
 			// VDS: external ID when the CR has one, never a card external ID
 			// when the CR has none, interface MACAddr when set, and the
 			// portgroup key or standard network MoRef.
@@ -1146,36 +1165,36 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				charCard{backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, "") },
 				true),
-			Entry("VDS: portgroup differs from the CR NetworkID",
+			Entry("Spec 021 T018: VDS: portgroup differs from the CR NetworkID",
 				netOPNetworkTypeMeta, "",
 				charCard{backing: charDVPGBacking("", pgB)},
 				func() ctrlclient.Object { return charVDSCR(pgA, "") },
-				false),
+				true),
 			Entry("VDS: CR external ID equals the card external ID",
 				netOPNetworkTypeMeta, "",
 				charCard{externalID: extIDA, backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, extIDA) },
 				true),
-			Entry("VDS: CR external ID differs from the card external ID",
+			Entry("Spec 021 T018: VDS: CR external ID differs from the card external ID",
 				netOPNetworkTypeMeta, "",
 				charCard{externalID: extIDB, backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, extIDA) },
-				false),
-			Entry("VDS: card has an external ID but the CR does not",
+				true),
+			Entry("Spec 021 T018: VDS: card has an external ID but the CR does not",
 				netOPNetworkTypeMeta, "",
 				charCard{externalID: extIDA, backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, "") },
-				false),
+				true),
 			Entry("VDS: interface MACAddr matches the card case-insensitively",
 				netOPNetworkTypeMeta, macAUp,
 				charCard{mac: macA, backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, "") },
 				true),
-			Entry("VDS: interface MACAddr differs from the card",
+			Entry("Spec 021 T018: VDS: interface MACAddr differs from the card",
 				netOPNetworkTypeMeta, macB,
 				charCard{mac: macA, backing: charDVPGBacking("", pgA)},
 				func() ctrlclient.Object { return charVDSCR(pgA, "") },
-				false),
+				true),
 			Entry("VDS: standard portgroup Network MoRef matches the CR NetworkID",
 				netOPNetworkTypeMeta, "",
 				charCard{backing: &vimtypes.VirtualEthernetCardNetworkBackingInfo{
@@ -1190,16 +1209,16 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				charCard{externalID: extIDA, mac: macA},
 				func() ctrlclient.Object { return charNSXTCR(extIDA, macAUp) },
 				true),
-			Entry("NSX-T: MAC differs",
+			Entry("Spec 021 T018: NSX-T: MAC differs",
 				nsxtNetworkTypeMeta, "",
 				charCard{externalID: extIDA, mac: macB},
 				func() ctrlclient.Object { return charNSXTCR(extIDA, macA) },
-				false),
-			Entry("NSX-T: interface ID differs",
+				true),
+			Entry("Spec 021 T018: NSX-T: interface ID differs",
 				nsxtNetworkTypeMeta, "",
 				charCard{externalID: extIDB, mac: macA},
 				func() ctrlclient.Object { return charNSXTCR(extIDA, macA) },
-				false),
+				true),
 
 			// VPC: the attachment ID must match; the MAC must match when the
 			// SubnetPort reports one other than the all-zero placeholder.
@@ -1213,16 +1232,16 @@ var _ = Describe("MapEthernetDevicesToSpecIdx characterization", func() {
 				charCard{externalID: extIDA, mac: macA},
 				func() ctrlclient.Object { return charVPCCR(extIDA, "") },
 				true),
-			Entry("VPC: MAC differs",
+			Entry("Spec 021 T018: VPC: MAC differs",
 				vpcNetworkTypeMeta, "",
 				charCard{externalID: extIDA, mac: macB},
 				func() ctrlclient.Object { return charVPCCR(extIDA, macA) },
-				false),
-			Entry("VPC: attachment ID differs",
+				true),
+			Entry("Spec 021 T018: VPC: attachment ID differs",
 				vpcNetworkTypeMeta, "",
 				charCard{externalID: extIDA, mac: macA},
 				func() ctrlclient.Object { return charVPCCR(extIDB, macA) },
-				false),
+				true),
 		)
 	})
 })
@@ -1267,6 +1286,201 @@ func charVPCCR(attachmentID, mac string) *vpcv1alpha1.SubnetPort {
 		},
 	}
 }
+
+var _ = Describe("DeviceKeyToSpecIdx", Label(testlabels.API), func() {
+	It("returns nil for a nil Info", func() {
+		Expect(network.DeviceKeyToSpecIdx(nil)).To(BeNil())
+	})
+
+	It("maps only the claiming match kinds", func() {
+		info := &network.Info{
+			Interfaces: []network.InterfaceState{
+				{Match: network.Match{Kind: network.MatchUnitNumber, AdapterKey: 4000}},
+				{Match: network.Match{Kind: network.MatchRecord, AdapterKey: 4001}},
+				{Match: network.Match{Kind: network.MatchIdentity, AdapterKey: 4002}},
+				{Match: network.Match{Kind: network.MatchOrphan, AdapterKey: 4003}},
+				{Match: network.Match{Kind: network.MatchPositional, AdapterKey: 4004}},
+				{Match: network.Match{Kind: network.MatchNone}},
+				{Match: network.Match{Kind: network.MatchAmbiguous, Candidates: []int32{4005, 4006}}},
+			},
+		}
+		Expect(network.DeviceKeyToSpecIdx(info)).To(Equal(map[int32]int{
+			4000: 0, 4001: 1, 4002: 2, 4003: 3, 4004: 4,
+		}))
+	})
+})
+
+var _ = Describe("IsClaim", Label(testlabels.API), func() {
+	DescribeTable("reports whether a match kind claims an adapter",
+		func(kind network.MatchKind, expected bool) {
+			Expect(network.IsClaim(kind)).To(Equal(expected))
+		},
+		Entry("UnitNumber", network.MatchUnitNumber, true),
+		Entry("Record", network.MatchRecord, true),
+		Entry("Identity", network.MatchIdentity, true),
+		Entry("Orphan", network.MatchOrphan, true),
+		Entry("Positional", network.MatchPositional, true),
+		Entry("None", network.MatchNone, false),
+		Entry("Ambiguous", network.MatchAmbiguous, false),
+	)
+})
+
+var _ = Describe("ObservedInfo", Label(testlabels.API), func() {
+	var (
+		ctx    context.Context
+		client ctrlclient.Client
+		vm     *vmopv1.VirtualMachine
+		moVM   mo.VirtualMachine
+	)
+
+	BeforeEach(func() {
+		ctx = providerTestContext(pkgcfg.NetworkProviderTypeVDS)
+		client = builder.NewFakeClient()
+		vm = providerTestVM()
+		vm.Spec.Network.Interfaces = parityInterfaces(2, pkgcfg.NetworkProviderTypeVDS)
+		moVM = providerTestMoVM(indistinguishableCards(2)...)
+	})
+
+	observe := func() *network.Info {
+		return network.Observe(ctx, network.ObserveInput{
+			Client: client,
+			VM:     vm,
+			MoVM:   moVM,
+		})
+	}
+
+	It("returns nil when the VM has no config", func() {
+		Expect(network.ObservedInfo(ctx, client, vm, mo.VirtualMachine{})).To(BeNil())
+	})
+
+	It("observes and matches when there is no reconcile state", func() {
+		info := network.ObservedInfo(ctx, client, vm, moVM)
+		Expect(info).ToNot(BeNil())
+		Expect(network.DeviceKeyToSpecIdx(info)).To(Equal(map[int32]int{4000: 0, 4001: 1}))
+	})
+
+	It("observes and matches when the reconcile state has no observation", func() {
+		ctx = network.WithContext(ctx, &network.ReconcileState{})
+		info := network.ObservedInfo(ctx, client, vm, moVM)
+		Expect(info).ToNot(BeNil())
+		Expect(network.DeviceKeyToSpecIdx(info)).To(Equal(map[int32]int{4000: 0, 4001: 1}))
+	})
+
+	It("returns the pass's observation when it is current", func() {
+		observed := observe()
+		ctx = network.WithContext(ctx, &network.ReconcileState{Observed: observed})
+		Expect(network.ObservedInfo(ctx, client, vm, moVM)).To(BeIdenticalTo(observed))
+	})
+
+	It("observes anew when the interfaces changed after the pass's observation", func() {
+		observed := observe()
+		ctx = network.WithContext(ctx, &network.ReconcileState{Observed: observed})
+
+		// A later step, such as the schema upgrade's unit number backfill,
+		// changes the interfaces.
+		vm.Spec.Network.Interfaces[0], vm.Spec.Network.Interfaces[1] =
+			vm.Spec.Network.Interfaces[1], vm.Spec.Network.Interfaces[0]
+
+		info := network.ObservedInfo(ctx, client, vm, moVM)
+		Expect(info).ToNot(BeIdenticalTo(observed))
+		Expect(info.Interfaces[0].Spec.Name).To(Equal("eth1"))
+	})
+
+	It("observes anew when the vSphere VM changed after the pass's observation", func() {
+		observed := observe()
+		ctx = network.WithContext(ctx, &network.ReconcileState{Observed: observed})
+
+		moVM.Config.ChangeVersion = "change-2"
+
+		Expect(network.ObservedInfo(ctx, client, vm, moVM)).ToNot(BeIdenticalTo(observed))
+	})
+})
+
+// Spec 021 T018: pin the shared mapping used by the planner and boot options.
+var _ = Describe("Shared NIC mapping with unit numbers", Label(testlabels.API), func() {
+	var (
+		vmCtx   pkgctx.VirtualMachineContext
+		devices []vimtypes.BaseVirtualDevice
+	)
+
+	numbered := func(name string, unitNumber int32) vmopv1.VirtualMachineNetworkInterfaceSpec {
+		return vmopv1.VirtualMachineNetworkInterfaceSpec{
+			Name:       name,
+			Network:    providerTestNetworkRef(pkgcfg.NetworkProviderTypeVDS, "net-a"),
+			UnitNumber: ptr.To(unitNumber),
+		}
+	}
+
+	unnumbered := func(name string) vmopv1.VirtualMachineNetworkInterfaceSpec {
+		return vmopv1.VirtualMachineNetworkInterfaceSpec{
+			Name:    name,
+			Network: providerTestNetworkRef(pkgcfg.NetworkProviderTypeVDS, "net-a"),
+		}
+	}
+
+	BeforeEach(func() {
+		vmCtx = pkgctx.VirtualMachineContext{
+			Context: pkgcfg.UpdateContext(
+				providerTestContext(pkgcfg.NetworkProviderTypeVDS),
+				func(config *pkgcfg.Config) {
+					config.Features.VMNetworkUnitNumbers = true
+				}),
+			Logger: suite.GetLogger().WithName("map_eth_devices_unit_numbers"),
+			VM:     providerTestVM(),
+		}
+
+		// Three indistinguishable cards at unit numbers 7, 8, and 9.
+		devices = indistinguishableCards(3)
+	})
+
+	mapping := func() map[int32]int {
+		return sharedMapping(vmCtx, builder.NewFakeClient(), providerTestMoVM(devices...))
+	}
+
+	It("maps numbered interfaces by unit number regardless of spec order", func() {
+		vmCtx.VM.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+			numbered("eth0", 9),
+			numbered("eth1", 7),
+		}
+		Expect(mapping()).To(Equal(map[int32]int{4002: 0, 4000: 1}))
+
+		By("reordering the spec entries keeps each interface's card")
+		vmCtx.VM.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+			numbered("eth1", 7),
+			numbered("eth0", 9),
+		}
+		Expect(mapping()).To(Equal(map[int32]int{4000: 0, 4002: 1}))
+	})
+
+	It("gives a numbered interface whose unit number has no card no mapping", func() {
+		vmCtx.VM.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+			numbered("eth0", 10),
+			numbered("eth1", 8),
+		}
+		// The cards at unit numbers 7 and 9 are not given to eth0.
+		Expect(mapping()).To(Equal(map[int32]int{4001: 1}))
+	})
+
+	It("does not fill a numbered interface's missing slot with an unnumbered interface's card", func() {
+		vmCtx.VM.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+			numbered("eth0", 10),
+			unnumbered("eth1"),
+			numbered("eth2", 8),
+		}
+		// eth2 claims unit 8 exactly; eth1 takes the first remaining card by
+		// position; eth0 gets nothing and the card at unit 9 stays unclaimed.
+		Expect(mapping()).To(Equal(map[int32]int{4001: 2, 4000: 1}))
+	})
+
+	It("zips unnumbered interfaces with the cards the numbered interfaces leave", func() {
+		vmCtx.VM.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+			unnumbered("eth0"),
+			numbered("eth1", 7),
+			unnumbered("eth2"),
+		}
+		Expect(mapping()).To(Equal(map[int32]int{4001: 0, 4000: 1, 4002: 2}))
+	})
+})
 
 var _ = Describe("MapEthernetDevicesToSpecIdx unit numbers", func() {
 

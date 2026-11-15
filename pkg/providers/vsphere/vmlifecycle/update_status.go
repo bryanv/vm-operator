@@ -2437,10 +2437,9 @@ func reconcileStatusNetworkExtraConfig(
 	configInfo := *moVM.Config
 	observed := pkgutil.OptionValues(configInfo.ExtraConfig)
 	poweredOn := vm.Status.PowerState == vmopv1.VirtualMachinePowerStateOn
-	matcher := networkextraconfig.DefaultNICMatcher(
-		configInfo.Hardware.Device,
-		vm.Spec.Network.Interfaces,
-		pkgcfg.FromContext(vmCtx).Features.VMNetworkUnitNumbers)
+	// Use the same interface-to-adapter mapping as the config path so the
+	// condition and status describe the adapters that NIC tuning targets.
+	matcher := networkextraconfig.NICMatcherFromContext(vmCtx, vm.Spec.Network.Interfaces, configInfo.Hardware.Device)
 
 	overlay, blocked, blockedPowerOff := reconcileStatusNetworkExtraConfigInterfaces(
 		vmCtx, moVM, configInfo, observed, matcher)

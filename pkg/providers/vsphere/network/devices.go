@@ -31,7 +31,9 @@ import (
 )
 
 // CreateVirtualEthernetCard creates a new VirtualEthernetCard based on the Device
-// and the InterfaceSpec.
+// and the InterfaceSpec. It resolves the Device's Ethernet card backing and
+// builds the card with BuildAdd, so the create path and the update path's
+// planner build an added card the same way.
 func CreateVirtualEthernetCard(
 	ctx context.Context,
 	dev Device,
@@ -43,42 +45,18 @@ func CreateVirtualEthernetCard(
 			dev.NetworkID, dev.Backing.Reference().Value, err)
 	}
 
-	// Build the card type the interface asks for. The names are the govmomi
-	// EthernetCardTypes names. An unset or unrecognized type falls back to
-	// vmxnet3, the CRD default.
-	//
-	// SRIOV is the exception: an SR-IOV card needs a physical function backing
-	// that the interface spec cannot express, so it keeps the vmxnet3 fallback
-	// until SR-IOV support lands (the SR-IOV follow-on scope in spec.md for
-	// 008-nic-unit-numbers).
-	var cardType string
-	switch interfaceSpec.Type {
-	case vmopv1.VirtualMachineNetworkInterfaceTypeE1000:
-		cardType = "e1000"
-	case vmopv1.VirtualMachineNetworkInterfaceTypeE1000e:
-		cardType = "e1000e"
-	case vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet2:
-		cardType = "vmxnet2"
-	case vmopv1.VirtualMachineNetworkInterfaceTypePCNet32:
-		cardType = "pcnet32"
-	default:
-		// VMXNet3, SRIOV (see above), unset, or unrecognized.
-		cardType = "vmxnet3"
-	}
-
-	ethDev, err := object.EthernetCardTypes().CreateEthernetCard(cardType, backing)
+	// The MAC address is passed through as given rather than normalized, so
+	// the card carries exactly the provider's value, as it always has.
+	ethDev, err := BuildAdd(AddInput{
+		Interface: interfaceSpec.Name,
+		Target: &Attachment{
+			ExternalID: externalIDIntent(dev.ExternalID),
+			MAC:        MACPolicy{Pinned: dev.MacAddress},
+		},
+		Backing: backing,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("unable to create Ethernet card for backing %s: %w",
-			dev.Backing.Reference().Value, err)
-	}
-
-	ethCard := ethDev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
-	ethCard.ExternalId = dev.ExternalID
-	if dev.MacAddress != "" {
-		ethCard.MacAddress = dev.MacAddress
-		ethCard.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
-	} else {
-		ethCard.AddressType = string(vimtypes.VirtualEthernetCardMacTypeGenerated)
+		return nil, err
 	}
 
 	// TODO: interfaceSpec.VNUMANodeID, VMXNet3. We need to sort out how to deal

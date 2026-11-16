@@ -79,6 +79,20 @@ var _ = Describe("ReconcileState", Label(testlabels.API), func() {
 			Expect(pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug).To(BeTrue())
 			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{}))
 		})
+
+		It("applies a policy override after reading the capability", func() {
+			ctx := pkgcfg.UpdateContext(
+				pkgcfg.NewContextWithDefaultConfig(),
+				func(config *pkgcfg.Config) {
+					config.Features.VMNetworkHotPlug = true
+				})
+			ctx = network.WithPolicyOverride(ctx, func(p *network.Policy) {
+				p.InterfaceStatus = true
+			})
+			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{
+				InterfaceStatus: true,
+			}))
+		})
 	})
 
 	Context("InterfaceState records", func() {

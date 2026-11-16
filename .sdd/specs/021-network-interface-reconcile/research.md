@@ -126,6 +126,15 @@ Record VM hardware/guest versions, actual card subtype, provider/backing, host a
 
 14. **R14 / Q2**: Validate a single Remove+Add reconfigure at the same unit for concrete type changes in both directions for VMXNET3/E1000e and each additional supported type, powered off and powered on. Type-changing Edit comparison is not required. Capture the SOAP concrete type, task outcome, hardware read-back, and actual guest PCI device/driver before any reboot or power cycle. Cover destination-incompatible tuning/UPT fields, generated and pinned MACs, simultaneous attachment change, pending provider readiness, failure/uncertain completion, operator restart, and subsequent no-op. Record supported pairs separately from merely accepted requests; neither a config-only type change nor a vcsim result proves live replacement.
 
+## Experiment results
+
+### Implementation verification on a Supervisor, 2026-11-15
+
+Same vCenter/ESXi 9.2 VDS environment, with the hot-plug capability enabled and VM Operator built from the implementation branch. The VMs used Photon OS 5.0.
+
+- Parity (after T011–T014 and T023, and again after T020): an existing Cloud-Init VM with one interface kept its adapter key, MAC, IP, and all conditions after the operator was redeployed. The only reconfigure was the routine backup ExtraConfig refresh.
+- G2 (T020): adding an interface on a nonexistent network to a running VM left it running with `VirtualMachineNetworkReady=False`, reason `ProviderPending`, naming the interface. A power-off request succeeded (previously blocked). A power-on request was held for 60 s with `VirtualMachinePowerStateSynced=False`. Removing the interface let the VM power on with its remaining adapter unchanged, and the pending provider resource was deleted. Before T022, each requeued pass emitted an `UpdateFailure` Event; T022 removes that.
+
 ## Draft decisions
 
 Keep old backing plus disconnection as the baseline; make placeholder backing optional. Use explicit readiness data rather than conditions for control flow. Preserve unit-number identity and lazy bootstrap construction. Prefer unique matching evidence over destructive guesses. Keep old provider resources until observed detachment, even if this delays cleanup. Gate rollout of platform-dependent cases on the experiments above.

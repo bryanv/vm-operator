@@ -1390,26 +1390,31 @@ func (vs *vSphereVMProvider) reconcileStatus(
 
 	vmCtx.Logger.V(4).Info("Reconciling status")
 
+	networkPolicy := network.PolicyFromContext(vmCtx)
+	if st, ok := network.FromContext(vmCtx); ok {
+		networkPolicy = st.Policy
+	}
+
 	var (
+		networkInfo                      *network.Info
 		networkDeviceKeysToSpecIdxNaming map[int32]int
 		networkDeviceKeysToUnitNumber    map[int32]int32
 	)
-	if vmCtx.MoVM.Config != nil {
+	if networkPolicy.InterfaceStatus || !pkgcfg.FromContext(vmCtx).Features.VMNetworkUnitNumbers {
+		networkInfo = network.ObservedInfo(vmCtx, vs.k8sClient, vmCtx.VM, vmCtx.MoVM)
+		networkDeviceKeysToSpecIdxNaming = network.DeviceKeyToSpecIdx(networkInfo)
+	} else if vmCtx.MoVM.Config != nil {
+		// Tools-only status can name a numbered miss using an unclaimed
+		// adapter. This fallback must never drive hardware or boot order.
 		_, networkDeviceKeysToSpecIdxNaming = network.MapEthernetDevicesToSpecIdx(
 			vmCtx, vs.k8sClient, vmCtx.MoVM)
-
-		// Observed NIC unit numbers, keyed by device key, for the status
-		// path. Gated on the capability: when disabled the map stays nil and
-		// status.network.interfaces[i].unitNumber is never written.
-		if pkgcfg.FromContext(vmCtx).Features.VMNetworkUnitNumbers {
-			networkDeviceKeysToUnitNumber = make(map[int32]int32)
-			for _, dev := range vmCtx.MoVM.Config.Hardware.Device {
-				if !pkgutil.IsEthernetCard(dev) {
-					continue
-				}
-				if u := dev.GetVirtualDevice().UnitNumber; u != nil {
-					networkDeviceKeysToUnitNumber[dev.GetVirtualDevice().Key] = *u
-				}
+		networkDeviceKeysToUnitNumber = make(map[int32]int32)
+		for _, dev := range vmCtx.MoVM.Config.Hardware.Device {
+			if !pkgutil.IsEthernetCard(dev) {
+				continue
+			}
+			if u := dev.GetVirtualDevice().UnitNumber; u != nil {
+				networkDeviceKeysToUnitNumber[dev.GetVirtualDevice().Key] = *u
 			}
 		}
 	}
@@ -1435,6 +1440,8 @@ func (vs *vSphereVMProvider) reconcileStatus(
 			HomeStoragePolicyQuerier:         homeStoragePolicyQuerier,
 			NetworkDeviceKeysToSpecIdxNaming: networkDeviceKeysToSpecIdxNaming,
 			NetworkDeviceKeysToUnitNumber:    networkDeviceKeysToUnitNumber,
+			NetworkPolicy:                    networkPolicy,
+			NetworkInfo:                      networkInfo,
 		})
 }
 

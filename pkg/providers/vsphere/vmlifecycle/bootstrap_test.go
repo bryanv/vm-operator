@@ -773,7 +773,6 @@ var _ = Describe("GetBootstrapArgs provider nameservers", func() {
 			vmCtx,
 			ctrlfake.NewClientBuilder().Build(),
 			bootstraps,
-			false,
 			vmlifecycle.BootstrapData{})
 	})
 

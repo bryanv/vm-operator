@@ -441,6 +441,19 @@ var _ = Describe("ReconcileState Readiness", Label(testlabels.API), func() {
 		}),
 	)
 
+	It("Spec 021 T029: is ready without a guest report, whatever the power state and Tools status", func() {
+		// Readiness never depends on guest validity, so a powered-off VM
+		// whose adapters are hardware-ready is not blocked by VMware Tools.
+		vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+		vmCtx.MoVM.Guest = &vimtypes.GuestInfo{
+			ToolsRunningStatus: string(vimtypes.VirtualMachineToolsRunningStatusGuestToolsNotRunning),
+		}
+		Expect(st.Readiness(vmCtx).Ready()).To(BeTrue())
+
+		vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+		Expect(st.Readiness(vmCtx).Ready()).To(BeTrue())
+	})
+
 	It("is not ready when the hardware changed after the observation", func() {
 		vmCtx.MoVM.Config = &vimtypes.VirtualMachineConfigInfo{ChangeVersion: "cv-2"}
 		Expect(st.Readiness(vmCtx).Ready()).To(BeFalse())

@@ -317,7 +317,7 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 	})
 
 	Context("identity", func() {
-		It("reserves unique claims before resolving several candidates in device order", func() {
+		It("reserves unique claims before resolving several candidates in unit-number order", func() {
 			eth1 := readyIface("eth1", dvpgTarget(matchPGA))
 			eth1.Provider.Target.MAC.Pinned = "00:50:56:00:01:a0"
 
@@ -336,7 +336,7 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 			Expect(changes(info)).To(HaveEach(network.AttachmentChangeUnchanged))
 		})
 
-		It("assigns duplicate backings in spec and device order", func() {
+		It("assigns duplicate backings in spec and unit-number order", func() {
 			info = matchInfo(
 				[]network.InterfaceState{
 					readyIface("eth0", dvpgTarget(matchPGA)),
@@ -347,6 +347,22 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 			network.MatchInterfaces(ctx, info)
 
 			Expect(claims(info)).To(Equal(map[string]int32{"eth0": 4000, "eth1": 4001}))
+			Expect(kinds(info)).To(HaveEach(network.MatchIdentity))
+		})
+
+		It("Spec 020 T038 assigns duplicate backings in unit-number order regardless of device order", func() {
+			info = matchInfo(
+				[]network.InterfaceState{
+					readyIface("eth0", dvpgTarget(matchPGA)),
+					readyIface("eth1", dvpgTarget(matchPGA)),
+					readyIface("eth2", dvpgTarget(matchPGA)),
+				},
+				dvpgCard(4000, 7, matchPGA),
+				dvpgCard(4002, 9, matchPGA),
+				dvpgCard(4001, 8, matchPGA))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(claims(info)).To(Equal(map[string]int32{"eth0": 4000, "eth1": 4001, "eth2": 4002}))
 			Expect(kinds(info)).To(HaveEach(network.MatchIdentity))
 		})
 
@@ -475,6 +491,41 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 					Expect(kinds(info)).To(HaveEach(network.MatchPositional))
 				}
 			}
+		})
+
+		It("Spec 020 T038 pairs ambiguous interfaces with adapters in unit-number order", func() {
+			info = matchInfo(
+				[]network.InterfaceState{
+					phaseIface("eth0", network.ResolutionPending),
+					phaseIface("eth1", network.ResolutionPending),
+					phaseIface("eth2", network.ResolutionPending),
+				},
+				dvpgCard(4000, 7, matchPGA),
+				dvpgCard(4002, 9, matchPGA),
+				dvpgCard(4001, 8, matchPGA))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(claims(info)).To(Equal(map[string]int32{"eth0": 4000, "eth1": 4001, "eth2": 4002}))
+			Expect(kinds(info)).To(HaveEach(network.MatchPositional))
+		})
+
+		It("Spec 020 T038 sorts adapters without a unit number last and breaks ties by key", func() {
+			info = matchInfo(
+				[]network.InterfaceState{
+					phaseIface("eth0", network.ResolutionPending),
+					phaseIface("eth1", network.ResolutionPending),
+					phaseIface("eth2", network.ResolutionPending),
+					phaseIface("eth3", network.ResolutionPending),
+				},
+				dvpgCard(4005, -1, matchPGA),
+				dvpgCard(4003, -1, matchPGA),
+				dvpgCard(4009, 8, matchPGA),
+				dvpgCard(4008, 8, matchPGA))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(claims(info)).To(Equal(map[string]int32{
+				"eth0": 4008, "eth1": 4009, "eth2": 4003, "eth3": 4005,
+			}))
 		})
 
 		It("zips the pending entries around the identity claims", func() {

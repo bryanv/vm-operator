@@ -2114,6 +2114,152 @@ var _ = Describe("UpdateStatus", func() {
 				})
 			})
 
+			Context("Spec 020 T029: guest invalidation, powered-off scope", func() {
+				const ip6 = "2001:db8::2"
+
+				// staleGuest makes the guest report the NICs, with DNS and an
+				// IPv6 address, as it did before the VM stopped.
+				staleGuest := func() {
+					nic0 := guestNIC(key0, mac0, ip0, ip6)
+					nic0.DnsConfig = &vimtypes.NetDnsConfigInfo{
+						HostName:  "my-vm",
+						IpAddress: []string{"192.168.10.1"},
+					}
+					vmCtx.MoVM.Guest.Net[0] = nic0
+					vmCtx.MoVM.Guest.IpStack = []vimtypes.GuestStackInfo{{}}
+				}
+
+				expectNoGuestData := func(reason string) {
+					GinkgoHelper()
+					for _, name := range []string{eth0, eth1} {
+						s := entry(name)
+						Expect(s.Hardware).ToNot(BeNil())
+						Expect(s.IP).To(BeNil(), name)
+						Expect(s.DNS).To(BeNil(), name)
+						expectCond(name, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+							metav1.ConditionUnknown, reason)
+						expectCond(name, vmopv1.VirtualMachineNetworkInterfaceConditionReady, metav1.ConditionTrue, "")
+					}
+					Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+					Expect(vmCtx.VM.Status.Network.PrimaryIP6).To(BeEmpty())
+					Expect(vmCtx.VM.Status.Network.IPStacks).To(BeEmpty())
+				}
+
+				When("the VM is powered off and Guest.Net still holds entries", func() {
+					BeforeEach(func() {
+						staleGuest()
+						vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+					})
+
+					It("Spec 020 T029: accepts no guest NIC data and publishes no primary IP", func() {
+						expectNoGuestData(vmopv1.VirtualMachineNetworkInterfaceVMNotRunningReason)
+					})
+				})
+
+				When("VMware Tools is not running and Guest.Net still holds entries", func() {
+					BeforeEach(func() {
+						staleGuest()
+						vmCtx.MoVM.Guest.ToolsRunningStatus = string(vimtypes.VirtualMachineToolsRunningStatusGuestToolsNotRunning)
+					})
+
+					It("Spec 020 T029: accepts no guest NIC data and publishes no primary IP", func() {
+						expectNoGuestData(vmopv1.VirtualMachineNetworkInterfaceToolsUnavailableReason)
+					})
+				})
+
+				When("a previous pass published guest data and the VM is now powered off", func() {
+					BeforeEach(func() {
+						vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+						vmCtx.VM.Status.Network = &vmopv1.VirtualMachineNetworkStatus{
+							PrimaryIP4: ip0,
+							Interfaces: []vmopv1.VirtualMachineNetworkInterfaceStatus{
+								{
+									Name:      eth0,
+									DeviceKey: key0,
+									IP: &vmopv1.VirtualMachineNetworkInterfaceIPStatus{
+										MACAddr: mac0,
+										Addresses: []vmopv1.VirtualMachineNetworkInterfaceIPAddrStatus{
+											{Address: ip0 + "/24"},
+										},
+									},
+									DNS: &vmopv1.VirtualMachineNetworkDNSStatus{HostName: "my-vm"},
+								},
+							},
+						}
+					})
+
+					It("Spec 020 T029: rebuilds the entries and removes the published guest data", func() {
+						Expect(names()).To(Equal([]string{eth0, eth1}))
+						Expect(entry(eth0).IP).To(BeNil())
+						Expect(entry(eth0).DNS).To(BeNil())
+						Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+					})
+				})
+
+				When("the adapter is on its new attachment and the VM was powered on", func() {
+					BeforeEach(func() {
+						// The adapter was edited while powered off, so the
+						// observation shows it Unchanged. Tools has not yet
+						// reported the NIC, and Guest.IpAddress is the one
+						// from before the power cycle.
+						vmCtx.MoVM.Guest.Net = vmCtx.MoVM.Guest.Net[1:]
+						vmCtx.MoVM.Guest.IpAddress = ip0
+					})
+
+					It("Spec 020 T029: accepts nothing until Tools reports the NIC", func() {
+						expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+							metav1.ConditionUnknown, vmopv1.VirtualMachineNetworkInterfaceNotReportedReason)
+						Expect(entry(eth0).IP).To(BeNil())
+						Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+					})
+
+					When("Tools reports the NIC with the adapter's device key and MAC address", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Guest.Net = append(
+								[]vimtypes.GuestNicInfo{guestNIC(key0, mac0, ip0)},
+								vmCtx.MoVM.Guest.Net...)
+						})
+
+						It("Spec 020 T029: accepts the report and publishes the primary IP", func() {
+							expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+								metav1.ConditionTrue, "")
+							Expect(entry(eth0).IP).ToNot(BeNil())
+							Expect(entry(eth0).IP.MACAddr).To(Equal(mac0))
+							Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(Equal(ip0))
+						})
+					})
+				})
+
+				When("one interface is pending replacement on a running VM", func() {
+					BeforeEach(func() {
+						info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+					})
+
+					It("Spec 020 T029: withholds its guest data and does not publish its addresses", func() {
+						Expect(entry(eth0).IP).To(BeNil())
+						expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+							metav1.ConditionUnknown, vmopv1.VirtualMachineNetworkInterfaceAwaitingGuestReportReason)
+						// The guest's primary address is eth0's, so it is
+						// not corroborated by an eligible interface.
+						Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+					})
+
+					When("the guest's primary address is on the independent interface", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Guest.IpAddress = ip1
+						})
+
+						It("Spec 020 T029: still publishes the independent interface's primary IP", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+								metav1.ConditionTrue, "")
+							Expect(entry(eth1).IP).ToNot(BeNil())
+							Expect(entry(eth0).IP).To(BeNil())
+							Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(Equal(ip1))
+						})
+					})
+				})
+			})
+
 			Context("Spec 020 T025: spec-first status feedback", func() {
 				const (
 					unit2 = int32(9)

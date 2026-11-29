@@ -115,46 +115,25 @@ type AttachmentEditInput struct {
 //
 // Every input is validated before the copy is made, so on error c is
 // unchanged unless another contributor already edits the adapter. A change
-// that needs to clear a field, i.e. an external ID with a Clear intent, a
-// pinned MAC address that becomes vSphere-managed, or a subnet ID on an
-// adapter whose backing changes, returns an error wrapping
-// ErrClearUnsupported.
+// that needs to clear a field, i.e. an external ID with a Clear intent while
+// the adapter has one, or a subnet ID on an adapter whose backing changes,
+// returns an error wrapping ErrClearUnsupported. A change of the effective
+// MAC address while the VM is powered on returns ErrLiveMACChange: research
+// GV found that the guest is not notified of it, so it is applied powered off
+// or by replacing the adapter.
 func BuildAttachmentEdit(
 	c *DeviceChanges,
 	observed ObservedAdapter,
 	in AttachmentEditInput) (vimtypes.BaseVirtualDevice, error) {
 
-	have, err := observedEthernetCard(observed)
+	e, err := validateAttachmentEdit(observed, in.Target, in.PowerState)
 	if err != nil {
 		return nil, err
 	}
-	if in.Target == nil {
-		return nil, fmt.Errorf("cannot edit device %d: no target attachment", observed.Key)
-	}
-	target := *in.Target
-
-	sameBacking := backingUnchanged(target, observed)
-	if !sameBacking && in.Backing == nil {
+	if !e.sameBacking && in.Backing == nil {
 		return nil, fmt.Errorf(
 			"cannot edit device %d: its backing changes and no Ethernet card backing is given",
 			observed.Key)
-	}
-
-	// A subnet ID belongs to the previous attachment and must not be
-	// transplanted onto a new one, but it cannot be cleared on the wire.
-	if !sameBacking && have.SubnetId != "" {
-		return nil, fmt.Errorf("cannot edit device %d: its subnet ID %q must be cleared: %w",
-			observed.Key, have.SubnetId, ErrClearUnsupported)
-	}
-
-	setExternalID, err := externalIDEdit(observed.Key, target.ExternalID)
-	if err != nil {
-		return nil, err
-	}
-
-	pinnedMAC, err := macEdit(observed.Key, target.MAC, have.AddressType)
-	if err != nil {
-		return nil, err
 	}
 
 	dev, err := c.Edit(observed)
@@ -163,17 +142,26 @@ func BuildAttachmentEdit(
 	}
 	ethCard := dev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
 
-	if !sameBacking {
+	if !e.sameBacking {
 		ethCard.Backing = in.Backing
 	}
 
-	if setExternalID != nil {
-		ethCard.ExternalId = *setExternalID
+	if e.externalID != nil {
+		ethCard.ExternalId = *e.externalID
 	}
 
-	if pinnedMAC != "" {
-		ethCard.MacAddress = pinnedMAC
+	// The copy restates the observed address type and MAC address unless the
+	// transition changes them: omitting a vSphere-managed MAC address would
+	// make vCenter assign a new one (research R10).
+	switch {
+	case e.mac.pinned != "":
+		ethCard.MacAddress = e.mac.pinned
 		ethCard.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+	case e.mac.reassign:
+		// The validated manual-to-managed payload: assigned, with the MAC
+		// address omitted, so vCenter assigns a new one (research R10).
+		ethCard.MacAddress = ""
+		ethCard.AddressType = string(vimtypes.VirtualEthernetCardMacTypeAssigned)
 	}
 
 	if in.Reconnect {
@@ -186,6 +174,85 @@ func BuildAttachmentEdit(
 	}
 
 	return dev, nil
+}
+
+// ErrLiveMACChange is returned by BuildAttachmentEdit for an Edit that would
+// change the effective MAC address of a running VM.
+var ErrLiveMACChange = errors.New("the MAC address of a running VM cannot be changed by an edit")
+
+// attachmentEdit is the validated outcome of an attachment Edit, before any
+// device is copied.
+type attachmentEdit struct {
+	sameBacking bool
+	externalID  *string
+	mac         macChange
+}
+
+// macChange is the address change of an attachment Edit. Both fields are
+// empty when the observed address type and MAC address are kept.
+type macChange struct {
+	// pinned is the provider-pinned MAC address to write with a manual
+	// address type.
+	pinned string
+
+	// reassign is true when a manual MAC address becomes vSphere-managed.
+	reassign bool
+}
+
+// changes reports whether the change gives the adapter a different MAC
+// address than observed.
+func (m macChange) changes(observedMAC string) bool {
+	return m.reassign || (m.pinned != "" && !strings.EqualFold(m.pinned, observedMAC))
+}
+
+// ValidateAttachmentEdit reports whether BuildAttachmentEdit can edit the
+// observed adapter to attach it to target in the given power state, without
+// copying any device or needing the target's backing. The planner uses it to
+// decide between an Edit and a replacement before composing device changes,
+// so status, which plans without backings, sees the same decision.
+func ValidateAttachmentEdit(
+	observed ObservedAdapter,
+	target *Attachment,
+	powerState vimtypes.VirtualMachinePowerState) error {
+
+	_, err := validateAttachmentEdit(observed, target, powerState)
+	return err
+}
+
+func validateAttachmentEdit(
+	observed ObservedAdapter,
+	target *Attachment,
+	powerState vimtypes.VirtualMachinePowerState) (attachmentEdit, error) {
+
+	have, err := observedEthernetCard(observed)
+	if err != nil {
+		return attachmentEdit{}, err
+	}
+	if target == nil {
+		return attachmentEdit{}, fmt.Errorf("cannot edit device %d: no target attachment", observed.Key)
+	}
+
+	e := attachmentEdit{sameBacking: backingUnchanged(*target, observed)}
+
+	// A subnet ID belongs to the previous attachment and must not be
+	// transplanted onto a new one, but it cannot be cleared on the wire.
+	// vCenter never reads it back on a VDS adapter (research R10), so this
+	// applies only where the adapter reports one.
+	if !e.sameBacking && have.SubnetId != "" {
+		return attachmentEdit{}, fmt.Errorf("cannot edit device %d: its subnet ID %q must be cleared: %w",
+			observed.Key, have.SubnetId, ErrClearUnsupported)
+	}
+
+	if e.externalID, err = externalIDEdit(observed.Key, target.ExternalID, have.ExternalId); err != nil {
+		return attachmentEdit{}, err
+	}
+
+	e.mac = macEdit(target.MAC, have.AddressType)
+	if powerState == vimtypes.VirtualMachinePowerStatePoweredOn && e.mac.changes(have.MacAddress) {
+		return attachmentEdit{}, fmt.Errorf("cannot edit device %d: %w", observed.Key, ErrLiveMACChange)
+	}
+
+	return e, nil
 }
 
 // BuildDisconnect edits the adapter's single mutable copy in c so that the
@@ -250,8 +317,9 @@ func backingUnchanged(target Attachment, observed ObservedAdapter) bool {
 }
 
 // externalIDEdit returns the external ID to write, or nil to keep the
-// adapter's external ID.
-func externalIDEdit(key int32, intent FieldIntent) (*string, error) {
+// adapter's external ID, observed. Clearing an external ID the adapter does
+// not have keeps it.
+func externalIDEdit(key int32, intent FieldIntent, observed string) (*string, error) {
 	switch intent.Op {
 	case IntentKeep:
 		return nil, nil
@@ -261,7 +329,13 @@ func externalIDEdit(key int32, intent FieldIntent) (*string, error) {
 			return &value, nil
 		}
 		// An empty value is a clear.
+		if observed == "" {
+			return nil, nil
+		}
 	case IntentClear:
+		if observed == "" {
+			return nil, nil
+		}
 	case IntentUnknown:
 		return nil, fmt.Errorf("cannot edit device %d: the target external ID is not known", key)
 	default:
@@ -271,26 +345,21 @@ func externalIDEdit(key int32, intent FieldIntent) (*string, error) {
 		key, ErrClearUnsupported)
 }
 
-// macEdit applies the MAC transition table. It returns the pinned MAC
-// address to write with a manual address type, or an empty string to keep
-// the adapter's address type and MAC address.
-func macEdit(key int32, target MACPolicy, observedAddressType string) (string, error) {
+// macEdit applies the MAC transition table in replacement.md.
+func macEdit(target MACPolicy, observedAddressType string) macChange {
 	if target.Pinned != "" {
 		// Write the destination's MAC address without adopting the old one.
-		return target.Pinned, nil
+		return macChange{pinned: target.Pinned}
 	}
 
 	// A vSphere-managed MAC address. Keep a Generated or Assigned address
 	// with its address type; vSphere reports a requested Generated address
 	// as Assigned. A manual address belongs to the previous provider and
-	// must not be kept, but a reset to a vSphere-managed address has no
-	// validated payload.
+	// must not be kept as if it were vSphere-managed.
 	if strings.EqualFold(observedAddressType, string(vimtypes.VirtualEthernetCardMacTypeManual)) {
-		return "", fmt.Errorf(
-			"cannot edit device %d: its manual MAC address must be cleared for a vSphere-managed address: %w",
-			key, ErrClearUnsupported)
+		return macChange{reassign: true}
 	}
-	return "", nil
+	return macChange{}
 }
 
 // connectInfo returns the card's connection information, allocating it when

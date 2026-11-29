@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -31,6 +33,7 @@ import (
 	vmopv1a5 "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	vmopv1common "github.com/vmware-tanzu/vm-operator/api/v1alpha6/common"
+	pkgconst "github.com/vmware-tanzu/vm-operator/pkg/constants"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/constants"
 	"github.com/vmware-tanzu/vm-operator/pkg/util/ptr"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/framework"
@@ -692,6 +695,100 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 				}
 				createAndVerifyVM(ctx, vm)
 				vmoperator.WaitForLinuxPrepCustomizeNextPowerOnFalse(ctx, config, svClusterClient, input.WCPNamespaceName, vm.Name)
+			})
+		})
+
+		Context("LinuxPrep with a network interface change", func() {
+			BeforeEach(func() {
+				skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
+			})
+
+			It("should re-run customization after a network interface is added", Label("experimental"), func() {
+				const hashKey = pkgconst.BootstrapHashCustomSpecAnnotationKey
+
+				ns := input.WCPNamespaceName
+				createAndVerifyVM(ctx, v1a2VM.DeepCopy())
+				vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, vmName)
+
+				vmMoID := vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, ns, vmName)
+				vmMoRef := types.ManagedObjectReference{Type: "VirtualMachine", Value: vmMoID}
+				vCenterClient := vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath())
+				propCollector := property.DefaultCollector(vCenterClient)
+
+				By("Waiting for the first customization to finish")
+				var firstStartTime time.Time
+				Eventually(func(g Gomega) {
+					var vmMO mo.VirtualMachine
+					g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"guest"}, &vmMO)).To(Succeed())
+					g.Expect(vmMO.Guest).ToNot(BeNil())
+					info := vmMO.Guest.CustomizationInfo
+					g.Expect(info).ToNot(BeNil())
+					g.Expect(info.CustomizationStatus).To(Equal(string(types.GuestInfoCustomizationStatusTOOLSDEPLOYPKG_SUCCEEDED)))
+					g.Expect(info.StartTime).ToNot(BeNil())
+					firstStartTime = *info.StartTime
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for the first customization of VM %s", vmName)
+
+				By("Recording the customization hash")
+				var firstHash string
+				Eventually(func(g Gomega) {
+					vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+					firstHash = vm.Annotations[hashKey]
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hash", vmName)
+
+				By("Powering off the VM")
+				vmoperator.PowerOffVirtualMachineAndWait(ctx, config, svClusterClient, ns, vmName)
+
+				By("Adding a second network interface")
+				Eventually(func() error {
+					return vmoperator.PatchVirtualMachine(ctx, svClusterClient, ns, vmName, func(vm *vmopv1.VirtualMachine) error {
+						if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) != 1 {
+							return fmt.Errorf("expected one network interface, got %v", vm.Spec.Network)
+						}
+						iface := *vm.Spec.Network.Interfaces[0].DeepCopy()
+						iface.Name = "eth1"
+						// Do not duplicate the first interface's MAC address
+						// or its backfilled unit number.
+						iface.MACAddr = ""
+						iface.UnitNumber = nil
+						vm.Spec.Network.Interfaces = append(vm.Spec.Network.Interfaces, iface)
+						return nil
+					}, ctrlclient.MergeFromWithOptimisticLock{})
+				}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out adding a second network interface to VM %s", vmName)
+
+				Eventually(func(g Gomega) {
+					var vmMO mo.VirtualMachine
+					g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"config.hardware.device"}, &vmMO)).To(Succeed())
+					g.Expect(vmMO.Config).ToNot(BeNil())
+					ethCards := object.VirtualDeviceList(vmMO.Config.Hardware.Device).SelectByType((*types.VirtualEthernetCard)(nil))
+					g.Expect(ethCards).To(HaveLen(2), "VM should have two EthernetCards configured")
+				}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out waiting for VM %s to have a second EthernetCard", vmName)
+
+				By("Powering on the VM")
+				vmoperator.PowerOnVirtualMachineAndWait(ctx, config, svClusterClient, ns, vmName)
+				vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, vmName)
+
+				By("Verifying that the customization hash changed")
+				Eventually(func(g Gomega) {
+					vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+					g.Expect(vm.Annotations[hashKey]).ToNot(Equal(firstHash))
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hash to change", vmName)
+
+				By("Verifying that vSphere customized the VM again")
+				Eventually(func(g Gomega) {
+					var vmMO mo.VirtualMachine
+					g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"guest"}, &vmMO)).To(Succeed())
+					g.Expect(vmMO.Guest).ToNot(BeNil())
+					info := vmMO.Guest.CustomizationInfo
+					g.Expect(info).ToNot(BeNil())
+					g.Expect(info.CustomizationStatus).To(Equal(string(types.GuestInfoCustomizationStatusTOOLSDEPLOYPKG_SUCCEEDED)))
+					g.Expect(info.StartTime).ToNot(BeNil())
+					g.Expect(info.StartTime.After(firstStartTime)).To(BeTrue(),
+						"customization start time %s is not after the first customization's %s", *info.StartTime, firstStartTime)
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s to be customized again", vmName)
 			})
 		})
 	})

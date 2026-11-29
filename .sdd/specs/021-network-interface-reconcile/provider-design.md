@@ -65,7 +65,7 @@ Keep one representation of each fact. An interface holds its API spec directly; 
 | `session/session_vm_update.go` | changed | Three dispatch sites call the helpers above; `doReconfigure` sets `ChangeVersion` when the policy allows. |
 | `vmprovider_vm.go` | changed | Allocate state before status, inject the eligibility resolver, gate power-on, convert deferred retries into a final `RequeueError`. |
 | `vmlifecycle/update_status.go` | changed | Interface assembly from `Info`; spec-first entries and new fields when `Policy.InterfaceStatus`. |
-| `vmlifecycle/bootstrap.go`, `bootstrap_cloudinit.go` | changed | `UpdatedEthCards` removed. `DoBootstrap` keeps a second customization hash when `Policy.NICsOutOfGOSCHash` (G15). |
+| `vmlifecycle/bootstrap.go`, `bootstrap_cloudinit.go` | changed | `UpdatedEthCards` removed. `DoBootstrap` keeps main's single customization hash (G15). |
 | `vmconfig/bootoptions`, `vmconfig/networkextraconfig`, `virtualmachine/networkextraconfig` | changed | Read the shared match from state; copy before editing; skip keys the plan removes. |
 
 Paths are relative to `pkg/providers/vsphere/` except `vmconfig/`, which is `pkg/vmconfig/`.
@@ -562,12 +562,11 @@ The listing is a single labeled list split into `Info.Owned` (VM-owned, never ex
 // Policy holds the capability-dependent choices for one pass.
 // Everything else in the network code is unconditional.
 type Policy struct {
-	LiveChanges       bool // apply eligible changes while powered on
-	EditAttachments   bool // broader Edit/Disconnect; false keeps legacy edits
-	InterfaceStatus   bool // spec-first entries and new status fields
-	AdapterTypes      bool // honor explicit types; Replace on mismatch
-	NICsOutOfGOSCHash bool // G15: NIC changes do not re-customize
-	ChangeVersion     bool // guard NIC tasks with ChangeVersion
+	LiveChanges     bool // apply eligible changes while powered on
+	EditAttachments bool // broader Edit/Disconnect; false keeps legacy edits
+	InterfaceStatus bool // spec-first entries and new status fields
+	AdapterTypes    bool // honor explicit types; Replace on mismatch
+	ChangeVersion   bool // guard NIC tasks with ChangeVersion
 }
 
 func PolicyFromContext(ctx context.Context) Policy {
@@ -575,12 +574,11 @@ func PolicyFromContext(ctx context.Context) Policy {
 	return Policy{
 		// Each field is wired to on by the last task of its
 		// delivery group; until then it is a literal false.
-		LiveChanges:       on,
-		EditAttachments:   on,
-		InterfaceStatus:   on,
-		AdapterTypes:      on,
-		NICsOutOfGOSCHash: on,
-		ChangeVersion:     on,
+		LiveChanges:     on,
+		EditAttachments: on,
+		InterfaceStatus: on,
+		AdapterTypes:    on,
+		ChangeVersion:   on,
 	}
 }
 ```
@@ -590,7 +588,6 @@ With every field false, the restructured code reproduces today's results:
 - Attachment changes proven through the existing same-name orphan-CR association retain today’s Edit, preserving the observed concrete type and key. Existing unmatched/replacement cases retain Remove+Add. T012/T015 test both paths. Upcoming explicit interface `spec.type` support (G16/T037) takes precedence once activated: a requested type mismatch uses Remove+Add; omitted type continues to preserve matched hardware.
 - An Add of any type builds VMXNet3.
 - Status keeps Tools-reported entries.
-- LinuxPrep/Sysprep keep the single customization hash.
 - No `ChangeVersion` is set.
 - Running-VM changes wait for power-off, except VPC restore. Today `handleRestoredVPCInterfaces` edits a running VM's restored adapter in place (same MAC, new external ID and backing). The planner keeps that one live Edit when `EditAttachments` is false, and keeps Remove+Add for a powered-off restore.
 
@@ -607,18 +604,7 @@ New operation records are written only for capability-enabled attachment or hard
 
 ### Bootstrap hash (G15)
 
-With `NICsOutOfGOSCHash`, `DoBootstrap` computes a second hash of the LinuxPrep/Sysprep `CustomizationSpec` with `NicSettingMap` cleared. It stores that hash in a new annotation next to `bootstrap-hash-customspec`:
-
-```text
-new hash present?  no  -> legacy hash == full(current)?
-                            yes: write both, no customize
-                            no : customize (today's rule); write both
-                   yes -> new hash == partial(current)?
-                            yes: refresh legacy hash, no customize
-                            no : customize; write both
-```
-
-Customization always carries the full current `NicSettingMap`. `customizeAtNextPowerOn` and the customize latch keep their meaning. The ConfigSpec hash (Cloud-Init, vAppConfig) is unchanged.
+`DoBootstrap` keeps main's single LinuxPrep/Sysprep customization hash, with or without the capability. An interface change that changes the `CustomizationSpec` re-customizes at the next start with the full current `NicSettingMap`. `customizeAtNextPowerOn` and the customize latch keep their meaning. The ConfigSpec hash (Cloud-Init, vAppConfig) is unchanged. Network-only customization of a running guest is follow-on work (spec Q10).
 
 ## Testing seams
 

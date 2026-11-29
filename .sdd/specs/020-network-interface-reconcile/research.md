@@ -141,6 +141,229 @@ Environment: vCenter 9.2.0 build 25917935 (API 9.1.2.0), ESXi 9.2.0 build 259178
 
 Not covered: other card types (SR-IOV, VRDMA), NSX-T and VPC backings, powered-off variants, pinned MACs, simultaneous attachment change, failed or uncertain tasks, and operator restart.
 
+### Second testbed, 2026-11-28
+
+Environment for every result below: vCenter 9.2.0 build 25950971 (API 9.1.2.0; the govmomi session negotiated 9.1.0.0, so `subnetId` is serialized), ESXi 9.2.0 build 25950449, VDS only. Backings are two early-binding DVPGs on one VDS (A and B) and one DVPG on a second VDS (C); two extra DVPGs carrying a `subnetId` were created for the subnet cases. Probe VMs are not managed by VM Operator: linked clones of a vmx-23 EFI Photon OS 5.0 VM (kernel 6.1 `esx` flavor, open-vm-tools 12.2.0, systemd-networkd, cloud-init 23.1.1), pinned to one host with DRS disabled per VM. Guest state was read through Tools guest operations rather than SSH so that disconnecting the NIC under test did not cut the observation channel. Requests were sent with the repository's pinned govmomi and traced to disk; the harness is `hack/vcresearch/nic-hot-plug`. No Supervisor or VM Operator was involved.
+
+Capability inputs re-read on this build match R1: `plugAndPlay` and `hotRemoveSupported` are true for `VirtualE1000`, `VirtualE1000e`, `VirtualVmxnet2`, `VirtualVmxnet3`, and `VirtualVmxnet3Vrdma` at vmx-15/21/23. `VirtualSriovEthernetCard` reports `plugAndPlay=false` with `hotRemoveSupported=true`, so SR-IOV hot-add must be denied from the config options alone. At vmx-23, 24 of 193 guest descriptors have `supportsHotPlugPCI=false` (all `darwin*`, `dosGuest`, `os2Guest`, `openServer5/6Guest`, `unixWare7Guest`, `winNTGuest`).
+
+### R10, 2026-11-28
+
+Each case edits one card, starting from a typed deep copy of the observed device, on a running VM and again on a powered-off VM. The results matched in both power states except where noted. Explicit empty elements were sent by replacing a sentinel string in the marshaled request, because the pinned marshaller omits empty strings.
+
+- **Wire shape.** An Edit built from the observed device restates the whole device. That includes `deviceInfo`, `slotInfo`, `resourceAllocation`, `wakeOnLanEnabled`, `uptCompatibilityEnabled`, the `xsi:type` of the concrete card (`VirtualVmxnet3` with `uptv2Enabled` and `strictLatencyConfig`, or `VirtualE1000e`), the DV port `portKey` and `connectionCookie`, and `connectable` (now including `migrateConnect=unset`). A no-op Edit of the observed card succeeds and changes nothing except `config.changeVersion`. It still runs a reconfigure task, so "no-op" must mean "no task submitted", not "an Edit with identical content".
+- **ExternalId.** An omitted (typed empty) `externalId` leaves the value in place. An explicit `<externalId></externalId>` clears it on both `VirtualVmxnet3` and `VirtualE1000e`. Setting or changing the external ID while restating the observed backing keeps the DV port. Product clear support (T016) still needs a serializer that can emit an explicit empty element; the sentinel replacement used here exists only in the harness.
+- **Port rebind.** An Edit whose DVPG backing names only the switch UUID and portgroup key (no `portKey`) moves the card to a new port on the same portgroup, with or without an external-ID change. The previous port was free again immediately: a later rebind reused it. Same-backing edits must therefore carry the observed `portKey`/`connectionCookie`. Only a real attachment change may submit a portgroup-only backing.
+- **SubnetId.** Setting a `subnetId` on a card whose DVPG has no subnet ID fails with `InvalidArgument` on `device.backing` (`com.vmware.vim.vpxd.dvs.subnetIdMismatch`). An explicit empty `<subnetId></subnetId>` fails with `InvalidArgument` on `device.subnetId` (`com.vmware.vim.vpxd.dvs.emptySubnetId`, "The subnet ID on VNIC can't be empty"), even when moving to a DVPG without a subnet. On a DVPG created with `subnetId` (backing type `standard`), the matching ID is accepted and a different ID fails with the same mismatch fault. The card read-back never includes `subnetId`, although the DVPG's own `config.subnetId` does. Moving a card between subnet DVPGs, or to a DVPG without a subnet, succeeds with `subnetId` omitted. So there is no reset operation: the only valid "no subnet" request is omission, a nonempty value is only a check against the target DVPG, and read-back cannot be used to compare it. Real NSX VPC portgroups were not available, so whether they also omit it from read-back is unverified.
+- **MAC address, running VM.**
+
+  | Requested `addressType` | Requested MAC | Result |
+  |---|---|---|
+  | omitted | omitted | MAC and `addressType` unchanged |
+  | `assigned` | omitted | vCenter assigns a **new** `00:50:56` MAC |
+  | `generated` | omitted | vCenter assigns a new `00:50:56` MAC; reads back `assigned` |
+  | `generated` | kept | The host generates a `00:0c:29` MAC derived from the VM, and `addressType` reads back `generated`. The same MAC came back on a later repeat. |
+  | `manual` | given | MAC applied as given |
+  | `manual` → `generated` | kept | Same `00:0c:29` result as `generated` with the MAC kept |
+  | `manual` → `generated` | omitted | New `00:50:56` MAC, reads back `assigned` |
+
+  Every Edit must restate the observed MAC and type. Omitting the MAC with `assigned`/`generated` regenerates it, and restating a vCenter-assigned MAC with type `generated` changes it on a running VM.
+- **MAC address, powered-off VM.** The results are the same, except that `generated` with the MAC kept only changes `addressType` to `generated` and keeps the MAC. The value it gets at the next power-on was not observed.
+- **Manual MAC range.** A manual MAC outside the VMware static range (`02:00:00:00:10:01`) was accepted, both running and powered off. vCenter does not enforce the `00:50:56:00:00:00`–`00:50:56:3F:FF:FF` range here, so any range policy belongs to VM Operator or the provider.
+
+Not covered: NSX-T and VPC portgroups (real subnet-backed VNICs), `VirtualSriovEthernetCard` and `VirtualVmxnet3Vrdma`, and opaque-network backings.
+
+### R2, 2026-11-28
+
+Each Edit changes backing, external ID, and MAC together, on a `VirtualVmxnet3` running and again powered off. Same-switch moves are A↔B and cross-switch moves go to or from C. Each transition was followed by re-submitting the observed card unchanged.
+
+- **vCenter accepts every transition, running and powered off:** generated→generated (MAC omitted or kept), generated→pinned, pinned→pinned, and pinned→generated (MAC omitted or kept), within one switch and across switches. Each moved the card to a new DV port. The old port reported no connectee immediately after the task. The MAC rules are the R10 rules: an omitted MAC gets a new vCenter MAC, and a MAC kept with type `generated` becomes a host `00:0c:29` MAC on a running VM.
+- **Idempotence.** Re-submitting the observed card changes only `changeVersion`; key, port, MAC, and external ID are stable.
+- **Duplicate MACs.** Setting a manual MAC equal to another NIC's MAC on the same VM was accepted, running and powered off. VM Operator must detect duplicates itself.
+- **A live MAC change does not reach the guest (R2G).** A running Photon VM had a peer VM on the same DVPG (`macChanges=false`, `forgedTransmits=false`) and a static IP keyed to the MAC. Both a vCenter-assigned and a manual MAC change succeeded in vCenter, and hardware read back the new MAC. The guest interface kept the old MAC, and ping to the peer failed from then on. A guest link bounce did not restore traffic, and neither did a disconnect/reconnect Edit. Within about 3 s, Tools reported the guest NIC with the old MAC and `deviceConfigId=-1` (no hardware match) while still listing its IP. A `vm.Reset` picked up the new MAC, and the guest's MAC-matched network config then no longer applied, so the address was lost. GV (below) explains the mechanism and corrects the claim that only a reboot recovers.
+- **Attachment-only live edits keep traffic.** A live backing change between two DVPGs on the same switch, with the MAC preserved, kept ping working (observed while setting up R2G). R8 examines guest reporting for this case.
+
+Not covered: NSX-T/VPC attachments, provider-pinned MAC/port coherence enforced by NSX, and guests other than Photon OS 5.0.
+
+### GV: what a live Edit looks like to the guest, 2026-11-29
+
+GV runs one test card at unit 8 on two guests: Ubuntu 20.04.3 and Photon OS 5.0.
+- **Ubuntu:** kernel 5.4, systemd 245, cloud-init 21.4. This is the Cluster API image in the testbed's content library.
+- **Photon:** kernel 6.1, systemd 253.
+
+**Setup.**
+- A peer VM sits on `network-1`. Its VDS security policy rejects promiscuous mode, MAC changes and forged transmits, which are the VDS defaults.
+- The test card's static address is matched by PCI path (`systemd-networkd` `Path=`), so the guest config does not depend on the MAC.
+- The guest runs `udevadm monitor` (net and pci), `ip monitor link address`, `dmesg -w`, and a 5 Hz ping to the peer.
+- Before each step a marker goes into every log. After the step the guest reports each interface's ifindex, current and permanent MAC, carrier change count, and PCI functions.
+- An unchanged ifindex means the kernel did not re-create the interface, so the guest saw no hot-plug.
+- The host side was read from the vSwitch port's MAC (`net-stats -l`) and the VM's `vmware.log`.
+
+Ubuntu and Photon behaved the same in every Edit step. They differed only in the Remove+Add path (last row), because the two VMs place their NICs on different kinds of slot. Rows are VMXNET3 unless marked.
+
+| Live Edit of the card | What the guest sees | Traffic |
+|---|---|---|
+| No-op (observed card re-submitted) | Nothing; no carrier change | No loss |
+| `externalId` only | Carrier down/up for about 20 ms; same interface | No loss |
+| Backing to another DVPG on the same L2 and back, MAC kept | Carrier down/up for about 20 ms; same interface | 0–1 pings lost |
+| `connected=false` | Carrier down, held | Stops |
+| `connected=true` | Carrier up | About 3 s to recover |
+| `wakeOnLanEnabled` toggled (read-back not checked) | Carrier down/up; the guest's Wake-on setting does not change | No loss |
+| `resourceAllocation` limit (read-back not checked) | Nothing | No loss |
+| `uptCompatibilityEnabled=true` (read-back not checked) | Nothing | No loss |
+| Different adapter type at the same key | Rejected with `InvalidDeviceSpec`; nothing | No loss |
+| MAC change (assigned or manual), VMXNET3 | Carrier down/up for about 20 ms only. Same ifindex, and the interface's current and permanent MAC keep the old value. | Stops and does not recover |
+| MAC change, E1000e | Carrier down/up for 2–3 s only. The guest keeps the old MAC. | Recovers after 2–3 s, still on the old MAC |
+| Remove+Add at the same unit (for comparison) | A PCI hot-unplug and hot-plug: udev `remove`/`add` on the PCI device, a new ifindex, and a driver probe. The same PCI address and name return, with the new MAC. | About 6 s lost on Ubuntu, about 1 s on Photon |
+
+Notes on the matrix:
+- On Ubuntu, `systemd-networkd` removed and re-added the static address on every carrier bounce.
+- E1000e carrier bounces lasted 2–3 s for every live Edit, including a backing-only change (2–10 pings lost). VMXNET3 bounces lasted about 20 ms.
+- The `wakeOnLanEnabled`, `resourceAllocation`, and `uptCompatibilityEnabled` rows did not read the field back, so "Nothing" may also mean that the Edit did not change it.
+- The Remove+Add path depends on the slot, not the distribution. The Ubuntu VM (BIOS firmware) has its NICs behind PCIe root ports, and the hot-plug went through PCIe native hot-plug (`pciehp`: attention button, slot power-off, card present). VMX logged `Requesting hot-remove of 'ethernet1'` and waited about 5 s for the guest to release the slot, which matches the `pciehp` button delay, before `Hot-adding ethernet1`. The task took about 8 s.
+- The Photon VM (EFI firmware) has its NICs on a conventional PCI bus (`0000:02:0x.0`). It logged no `pciehp` lines, and the task took about 2.5 s. Which firmware or hardware setting chooses the slot type was not isolated.
+
+**A live MAC Edit is not a hot-plug event.** For a MAC Edit, `vmware.log` shows `ConfigDB: Setting ethernet1.generatedAddress` and a hot-plug batch with no device operation. It shows no hot-remove and no hot-add. NIC hot-plug through Add and Remove works on both guests.
+
+**Why VMXNET3 traffic stops.**
+- VMX gives the device the new MAC: `vmware.log` logs `Ethernet1 MAC Address: <new>`.
+- The guest driver reads the MAC only when it probes the device, so it keeps sending with the old one. The vSwitch port, which reconnects on the Edit, reports the guest's old MAC.
+- On a portgroup that rejects MAC changes and forged transmits, traffic from a guest MAC that differs from the configured MAC is dropped.
+- GVS isolates the policy. On a DVPG that accepts MAC changes and forged transmits, the same live MAC Edit lost no pings while the guest kept the old MAC. Moving that card back to `network-1` with a backing-only Edit stopped traffic.
+
+**Guest-side recovery without a reboot, VMXNET3.** Each of these restored traffic within about 5 s:
+- Setting the interface to the hardware MAC (`ip link set dev X address <new>`).
+- Unbinding and rebinding the driver. The re-probed interface came up with the new MAC as its permanent address.
+- A guest reboot.
+
+A link bounce alone does not help: after one, the interface and the vSwitch port both still had the old MAC. The likely cause is that the driver programs its own MAC into the device when the link comes up, but that is inferred, not observed.
+
+**E1000e defers the MAC to the next power cycle.**
+- VMX records the new MAC in its config (`ConfigDB: Setting ethernet1.generatedAddress`). Unlike the VMXNET3 Edit, it logs no `Ethernet1 MAC Address` line, so the device apparently keeps the old MAC.
+- The guest kept the old MAC across a driver rebind and across a guest reboot. Only a power-off and power-on presented the new MAC.
+- Until then vCenter reports the new MAC while the wire carries the old one, and traffic keeps flowing. The vSwitch port showed the old MAC, as it did for VMXNET3. Presumably the port's security check also still uses the old MAC, because the device never took the new one, but that is inferred.
+
+**Tools.** After every live MAC Edit, Tools reported the guest NIC with the old MAC and `deviceConfigId=-1` until the guest's MAC matched the hardware again. On E1000e that held until the power cycle.
+
+**Guest network config across a MAC change.**
+- Ubuntu's cloud-init-generated netplan config matches the first NIC by `macaddress` and sets its name.
+- Photon's default `99-dhcp-en.network` matches by name.
+- After any guest-visible MAC change (re-probe, reboot, or Remove+Add with a new MAC), a MAC-keyed guest config no longer matches. Changing a pinned MAC therefore also needs guest reconfiguration. This inference comes from the generated config: in the probes cloud-init was not re-run and did not re-render it.
+
+**Backing and MAC changed together (GVB, Ubuntu).** The combined Edit behaves like a MAC-only Edit on the new portgroup:
+- **VMXNET3, live:** the guest saw only a link flap and kept the old MAC. The new port carried the old MAC, and traffic stopped. That held for both an assigned and a manual MAC. Once the guest set the hardware MAC, traffic resumed on the new portgroup, and Tools attributed the NIC to the card again (`deviceConfigId` matched, `network` named the new portgroup).
+- **E1000e, live:** traffic continued on the new portgroup with the old MAC (two pings lost). vCenter reported the new MAC and Tools reported `deviceConfigId=-1`.
+- **Powered off:** an E1000e Edit that changed backing and set a manual MAC, followed by power-on, brought the guest up with the new MAC on the new portgroup, and traffic worked at once. The guest config was matched by PCI path, so it still applied.
+
+**Implications.**
+- vSphere supports NIC hot-plug through Add and Remove. A live MAC Edit is not hot-plug: the guest gets at most a link flap.
+- With the default VDS security policy, a live MAC Edit cuts traffic on VMXNET3 until the guest adopts the new MAC.
+- On E1000e a live MAC Edit makes the inventory disagree with the wire until the next power cycle.
+- A MAC change must be applied either powered off or as a Remove+Add. A live MAC Edit is never right, whatever the guest.
+- A backing change or connection change by Edit reaches the guest only as a carrier event. The guest cannot tell from it that its network changed; it gets only a DHCP-renewal trigger.
+
+Not covered: NSX-T and VPC segment security (spoof guard and MAC management profiles), Windows guests, and E1000e on a portgroup that accepts MAC changes.
+
+### R5, 2026-11-28
+
+Each case is one Remove+Add of a `VirtualVmxnet3` at the same explicit unit number on a running VM with three NICs (units 7–9). A peer VM on the same DVPG was used for ping checks.
+
+- **Same-unit replacement works live.** The task took about 3.4 s. The new card reused the device key, unit number, and PCI slot, and was connected to a different DV port. The guest saw the new MAC at the same PCI address and interface name within about 10 s. Once the guest's MAC-matched address was reapplied, ping to the peer worked. This held for each variant:
+  - a new vCenter MAC;
+  - the old MAC carried over as a `manual` MAC (accepted, `addressType` reads back `manual`);
+  - a new pinned MAC on a different portgroup.
+
+  As in R1, the key and slot do not distinguish a replacement from the original card.
+- **Pre-host rejections are atomic.** Running and powered off, a request whose extra Add named a nonexistent DVS failed in vpxd (`NotFound`, `com.vmware.vim.vpxd.dvs.notFound`) and left the VM untouched. So did a stale `ConfigSpec.changeVersion` (`ConcurrentAccess`, `com.vmware.vim.vpxd.vpx.vmprov.ConfigVersionMismatch`).
+- **A host-side rejection of a live Remove+Add is not atomic (reproduced three times).** The case is Remove of the card at unit 8 plus Add of a new card at the occupied unit 9 on a running VM. The task failed with `InvalidDeviceSpec` ("Invalid configuration for device '1'", stage "Reconfiguring Virtual Machine on destination host"), and the VM read back unchanged when the task completed. Then:
+  - 6–8 s later the removed card disappeared from `config.hardware.device`, and its DV port reported no connectee;
+  - the guest lost the interface;
+  - `config.changeVersion` never changed;
+  - the removal persisted across guest shutdown and power-on, so the VM came back with two NICs.
+
+  Without the Remove, the same Add failed with nothing applied. On a powered-off VM the failed Remove+Add left all three cards in place. So the platform can hot-remove the old adapter even when the replacement task fails. Task failure does not prove the old card survived, and `changeVersion` does not reveal the change. A failed or uncertain live Remove+Add must therefore be treated as possibly partially applied. Follow it with a fresh hardware observation after a delay, not with a retry against the pre-task view. Validating unit-number availability before submission avoids this trigger. No other host-stage failure of a live Remove+Add could be produced here, so it is unknown whether other failures behave the same way.
+- **A task can succeed with a dead card.** A live Remove+Add whose Add named a nonexistent portgroup key on the real switch was accepted, with `VirtualVmxnet3` and with `VirtualE1000e`. The task succeeded, and the old card was removed as requested. The new card read back with that portgroup key, no port, `connected=false`, and `connectable.status=unrecoverableError`, and the guest saw it with no carrier. An Edit with the same backing fails at the host (R3). Task success alone does not show that a new card is attached: check `connectable.connected` and `status` on the result.
+- **Guest names are positional.** After the partial removal and a reboot, the guest renamed the former `eth2` to `eth1`. Kernel names in this guest are assigned by PCI order at boot, so any guest-side config keyed by name rather than MAC can move to a different adapter.
+
+Not covered: replacement rejected for reasons other than a unit collision (for example, a host resource limit), SR-IOV and VRDMA cards, and Windows guests.
+
+### R14 (remaining cases), 2026-11-28
+
+Each case is a single Remove+Add at unit 8, powered off and then running, followed by a no-op re-submit of the observed card. Read-back is the same in both power states unless noted.
+
+- **Supported pairs.** VMXNET3↔E1000e succeeded both ways powered off (about 0.5 s) and running (about 3 s). The variants were a new vCenter MAC, the old MAC carried as `manual`, and a pinned MAC with a simultaneous attachment and external-ID change. The new card kept key 4001, unit 8, and PCI slot 34, and the requested MAC, backing, and external ID applied. On the running VM the guest bound `e1000e` or `vmxnet3` at the same PCI address (`0000:02:02.0`) and interface name, with the requested MAC, within about 25 s and without a reboot. The re-submit changed only `changeVersion`.
+- **Destination-incompatible tuning.** Requesting `uptCompatibilityEnabled=true` on an `E1000e` destination was accepted. Adding a `VirtualVmxnet3` with `uptv2Enabled=true` (and UPT compatibility) failed before reaching the host, with `InvalidVmConfig` (`com.vmware.vim.vpxd.vmcheck.fullGuestMemoryRequiredForUPT`), and left the old card in place in both power states. UPTv2 needs a full memory reservation, so tuning must be filtered for the destination before submission.
+- **vCenter does not enforce the guest's supported adapter list.** Photon's descriptor lists only `VirtualE1000e`, `VirtualSriovEthernetCard`, `VirtualVmxnet3`, and `VirtualVmxnet3Vrdma`. Yet `VirtualVmxnet2`, `VirtualPCNet32`, and `VirtualE1000` swaps were all accepted, powered off and running. `E1000` came up in the guest with the `e1000` driver. `Vmxnet2` and `PCNet32` produced no guest interface because the kernel has no driver for them. `Policy.AdapterTypes` must check `GuestOsDescriptor.supportedEthernetCard` itself, as R1 found for `supportsHotPlugPCI`.
+- **Tools state flaps on live hot-plug.** After every live Remove+Add, `guest.toolsRunningStatus` read `guestToolsNotRunning` for about 5 s and `guest.net` was empty for 10–25 s, including the adapter that was not touched. This adds to the R1 lag observation: a Tools status alone is not a stable gate for publishing guest data immediately after a hot-plug.
+
+Not covered: SR-IOV and VRDMA destinations, failure or uncertainty after host acceptance (the R5 partial-removal result was reproduced only for same-type VMXNET3 with a unit collision), and operator restart.
+
+### R3 (platform half), 2026-11-28
+
+A running VM with two `VirtualVmxnet3` cards; the second card carried a static guest IP. Operator restart was simulated by logging out and observing from a new session. VM Operator itself was not restarted.
+
+- **Disconnect while keeping the backing.** Setting `connected=false`, `startConnected=false`, `allowGuestControl=false` in one Edit kept key, MAC, backing, and DV port. The guest saw carrier loss at once, and Tools reported the NIC `connected=false` with no IPs. A new session read the same state back, so the disconnected state is durable in the VM configuration and needs no saved operator state to rediscover.
+- **No guest reconnection path.** `vmware-toolbox-cmd device list` lists nothing in this guest, and `device enable`/`disable` on the NIC fails ("device not found"). That held both with `allowGuestControl=false` and later with `allowGuestControl=true`, and hardware never changed. On this probe VM the guest cannot reconnect or disconnect the NIC. The `isolation.device.*` settings were not inspected. The "later guest disconnect" case therefore cannot arise from inside the guest here; only an API client can disconnect the card.
+- **Apply and reconnect together.** An Edit that set the ready attachment (new portgroup, new external ID) plus `connected=true`, `startConnected=true`, `allowGuestControl=true` succeeded. The card moved to a new DV port with the same key and MAC, and the guest regained carrier with its address intact. The same request against a guest-disconnected card (`connected=false`, `allowGuestControl=true`) also succeeded.
+- **A failed apply leaves the card disconnected on its old attachment.** An Edit naming a nonexistent portgroup on the real switch, with `connected=true`, failed at the host stage with `InvalidDeviceSpec` (`com.vmware.vim.vm.error.invalidDvsPortBackingReconfig`). It left the card disconnected on its old backing and port. This was an Edit, not a Remove+Add; the R5 partial-apply behavior was not seen.
+- **`startConnected` governs power-on.** A card disconnected with `startConnected=true` came back `connected=true` after guest shutdown and power-on. A pending replacement must therefore set `startConnected=false`, or a restart attaches it to the old allocation.
+- **Reconfigure cannot be cancelled.** `ReconfigVM_Task` reported `cancelable=true`, but `CancelTask` returned `NotSupported` and the task completed. Cancellation of an in-flight NIC operation must therefore be a later, revalidated reconfigure, not a task cancel.
+
+Not covered: VM Operator restart between steps, guests that enable `isolation.device.connectable` controls, and NSX/VPC attachments.
+
+### R6 (platform half), 2026-11-28
+
+The VM started with one `VirtualVmxnet3` on A. Unnumbered generated-MAC cards were then added on the same backing, powered off and running.
+
+- **Unit and key assignment.** Unnumbered cards received the lowest free unit numbers in device-change order: two cards added powered off got units 8 and 9, and two hot-added got 10 and 11. In every case the device key was `4000 + (unit − 7)`, including an explicitly numbered card at unit 15 (key 4008). Key reuse after removal follows directly from this.
+- **Refilled units are listed last.** After hot-removing the card at unit 8 and hot-adding one unnumbered card, the new card took unit 8 and key 4001 and was the **last** ethernet card in `config.hardware.device`. The list order stayed [7, 9, 10, 11, 8] across guest shutdown and power-on, so it is insertion order, not unit, key, or slot order. The guest named the cards by PCI order and showed the refilled card as `eth1`. So "observed device order" (as `MapEthernetDevicesToSpecIdx` and the T014 positional zip use it) differs from unit order and guest order once a card has been replaced. The legacy zip already uses this order, so parity holds. But on a legacy VM whose same-backing interface the old Remove+Add path replaced, the zip pairs that interface with a different adapter. That is the existing behavior, not a new divergence. Whether to keep it as a documented limitation or to sort by unit number (a parity change) is an owner decision for Q5; see the reload result below.
+- **PCI slot follows add order.** In a mixed request (numbered unit 15 first, then an unnumbered card), the unnumbered card took unit 12 with slot 39, and the numbered card got slot 38. Slot order therefore follows device-change order, not unit order.
+- **Stability.** Units, keys, MACs, slots, and list order were unchanged by guest shutdown and power-on.
+- **List order is not stable across a configuration reload.** On a second VM, cards at units 7–9 had unit 8 removed and re-added while powered off, giving list order [7, 9, 8]. After power-on and a vMotion to another host, the order was [7, 8, 9], and it stayed so after vMotion back and after unregister and register. Whether power-on or the vMotion reordered it was not isolated. So an unchanged VM can see its ethernet cards reordered by vMotion or re-registration, and a positional zip "in observed device order" can then pair the same spec entries with different adapters. The same holds for the legacy `MapEthernetDevicesToSpecIdx` and `DefaultNICMatcher` zips on main. Sorting the remaining adapters by unit number (or key) would make the zip independent of list order. Unit order matched both the post-reload list order and the guest's PCI order in these runs. The feature owner chose unit-number order on 2026-11-29 (spec Q5 amendment, task T038).
+
+The consumer-sharing part of the contract (planning, readiness, status, MAC observation, boot options, and tuning all using one zip) is a code property: the T014 matcher unit tests exercise it, and this experiment does not. Pending entries, unequal counts, restart before MAC observation, and unchanged-VM power-on require the Supervisor run.
+
+### R8 (platform half), 2026-11-28
+
+A running VM with two NICs carried static addresses (no DHCP on these networks), and guest data was polled once per second.
+
+- **The `network` field is not a guest signal.** After a live backing change with key and MAC preserved, `guest.net[].network` named the new portgroup in the very next poll, and the reported IP stayed the same. vSphere derives `network` from the hardware, so it cannot show that the guest reconfigured.
+- **Same-IP after an attachment change.** The guest kept its address and Tools kept reporting it. Nothing in the report distinguished "still valid" from "stale but unchanged".
+- **Changed-IP latency.** When the guest changed its own address, the new value appeared about 17 s later.
+- **Guest MAC override.** After the guest changed its interface MAC, Tools reported the new MAC with `deviceConfigId=-1`, no network name, and no IPs (the MAC-matched config stopped applying). The guest.net entries remained. Reports with `deviceConfigId=-1` must not be attributed to an adapter, by position or otherwise.
+- **No Tools means no data, not stale data.** Stopping `vmtoolsd` cleared `guest.net` and `guest.ipAddress` at once, and they stayed empty through a later attachment change and a hot-add. After a guest reset, Tools reported running at about 16 s, and the first per-NIC entries appeared at about 52 s.
+- **Every live Edit bounces carrier (R8C).** Guest carrier went down and up, and `systemd-networkd` logged "Lost carrier"/"Gained carrier", for each of these live Edits:
+  - a same-switch backing change;
+  - a cross-switch backing change;
+  - a rebind to a new port on the same portgroup;
+  - an external-ID-only change.
+
+  A disconnect held carrier down, and the reconnect raised it. Carrier on the VM's other NIC did not change. A guest that renews DHCP on carrier change therefore gets a renewal trigger from any applied attachment change. Unrelated Edits also cause a brief outage, which is one more reason never to submit an Edit when nothing changed. GV (below) measured which Edits bounce carrier: a pure no-op Edit does not.
+
+Not covered: DHCP-addressed guests (no DHCP server on these networks), Windows guests, and an acknowledgement or refresh signal from Tools (none exists in `GuestNicInfo`).
+
+### R12, 2026-11-28
+
+A running VM had a static address on its second NIC. It was shut down from the guest and then powered on, with and without `ResetGuestInformation`.
+
+- **Powered on.** `ResetGuestInformation` fails with `InvalidState`.
+- **Power-off clears NIC data even without a reset.** After guest shutdown, `guest.net` was empty and `guest.ipAddress` was blank. Hostname, guest ID, full name, and Tools version were retained.
+- **Reset clears VM-wide guest identity too.** Powered off, the call succeeded. It cleared `guest.net` and additionally `hostName`, `guestId`, `guestFullName`, `toolsVersion`, `toolsRunningStatus` (empty), `guestState` (`unknown`), `ipStack`, and `disk`. The reset is VM-wide and gives nothing extra for NIC data, so it adds no value as a NIC revalidation step.
+- **Next-boot recovery.** With or without a reset, and with the same or a changed address, Tools reported running about 19 s after power-on and the first per-NIC report arrived about 49 s after power-on. It carried the current address. No stale address was observed after any power cycle.
+
+So vSphere guest NIC data is cleared whenever the VM powers off or Tools stops. Staleness is a running-VM problem only: the guest keeps reporting its old address after a live attachment change. The offline recovery path does not need `ResetGuestInformation`. Any staleness after a power cycle can only come from VM Operator's own copy in Kubernetes status, which must be invalidated by VM Operator, not by the vSphere cache. Privilege errors were not tested because the reset is unnecessary. A hard power-off (`PowerOffVM_Task`) of a VM with a reported address also cleared `guest.net` and `guest.ipAddress` immediately, keeping hostname and guest ID, the same as guest shutdown.
+
+### R4, 2026-11-28
+
+A `VirtualVmxnet3` on A, running and powered off, was edited to a disconnected (`connected`, `startConnected`, `allowGuestControl` all false) `VirtualEthernetCardNetworkBackingInfo` and then reverted to its DVPG with a portgroup-only backing.
+
+- **Accepted, in both power states.** An empty `deviceName` reads back as `VirtualEthernetCardLegacyNetworkBackingInfo`. A nonexistent network name (`nichp-placeholder-does-not-exist`) is accepted and read back as given: vCenter does not check that the name exists.
+- **The old DV port is released immediately.** The previous port reported no connectee as soon as the task completed, so a placeholder does detach the old attachment on VDS. Whether NSX/VPC release their port allocation on this signal was not tested.
+- **Revert preserves identity.** Reverting kept the key, unit, MAC, and external ID, and in this run even the same port number, which was simply the lowest free port.
+- **Hazard.** A placeholder name that happens to match a real standard portgroup on the host would become a real attachment. The empty-name legacy backing avoids that, but it is an unusual backing type that other code may not expect.
+
+Q3 can be answered for VDS: a placeholder is technically viable and does release the DV port. Disconnect-in-place (R3) already meets the baseline, so leaving placeholder support deferred remains reasonable. Not covered: NSX-T and VPC, and power-on with a placeholder backing.
+
 ### Implementation verification on a Supervisor, 2026-11-15
 
 Same vCenter/ESXi 9.2 VDS environment, with the hot-plug capability enabled and VM Operator built from the implementation branch. The VMs used Photon OS 5.0.
@@ -165,6 +388,6 @@ Remaining rollout gates are intentional: live edit/MAC/subnet behavior (Q2/R10),
 ## Review decisions (2026-10-31)
 
 - Preserve the existing same-name orphan-CR Edit with the hot-plug capability absent. It preserves concrete adapter type and key; describing every existing attachment change as Remove+Add was incorrect. Upcoming explicit interface `spec.type` support (G16/T037) will replace a matched adapter on an explicit type mismatch; omitted type preserves existing hardware.
-- Resolve Q5 with positional compatibility: after exact-number and unique claims, zip ambiguous legacy unnumbered interfaces in spec order with remaining observed hardware in device order. Planning, readiness, status, MAC observation, boot options, and tuning share that mapping. Do not filter pending entries out of the zip or use it for numbered misses. Guest-report-to-hardware validation remains a separate identity check.
+- Resolve Q5 with positional compatibility: after exact-number and unique claims, zip ambiguous legacy unnumbered interfaces in spec order with remaining observed hardware in device order (amended 2026-11-29: unit-number order; see R6). Planning, readiness, status, MAC observation, boot options, and tuning share that mapping. Do not filter pending entries out of the zip or use it for numbered misses. Guest-report-to-hardware validation remains a separate identity check.
 - Capability enablement is one-way on supported testbeds. Disable/re-enable cycles are not a delivery requirement; restart and unfinished-operation recovery remain required.
 - LinuxPrep/Sysprep are invoked only on an off-to-on transition, never to apply a hot-plug change to a running VM. Before power-on, hardware must match the current desired configuration regardless of the customization-hash policy. The review’s hash and task-order observations concerned the next power-on, not live customization or permission to start with stale hardware. The feature owner identified a future VC customization API improvement to clear pending customization; its availability and adoption are follow-up work, not an assumed current API or a prerequisite for hardware hot plug.

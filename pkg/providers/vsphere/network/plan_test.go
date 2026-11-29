@@ -737,6 +737,115 @@ var _ = Describe("BuildPlan", Label(testlabels.API), func() {
 	})
 })
 
+var _ = Describe("ProposedActions", Label(testlabels.API), func() {
+
+	var ctx context.Context
+
+	BeforeEach(func() {
+		ctx = matchContext(true)
+	})
+
+	newInfo := func() *network.Info {
+		info := matchInfo([]network.InterfaceState{
+			readyIface("eth0", dvpgTarget(matchPGA)),
+			readyIface("eth1", dvpgTarget(matchPGB)),
+			numbered(readyIface("eth2", dvpgTarget(matchPGC)), 10),
+			numbered(phaseIface("eth3", network.ResolutionPending), 11),
+		},
+			dvpgCard(4000, 7, matchPGA),
+			e1000eCard(4001, "dvportgroup-old", "", "", ""),
+			dvpgCard(4002, 9, "dvportgroup-extra"))
+		network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
+			orphanNetOP("vm-net-old-eth1", "eth1", "dvportgroup-old"),
+		})
+		return info
+	}
+
+	It("Spec 021 T025: returns nil for a nil observation", func() {
+		Expect(network.ProposedActions(nil, poweredOffInput())).To(BeNil())
+	})
+
+	DescribeTable("Spec 021 T025: equals the actions BuildPlan returns",
+		func(powerState vimtypes.VirtualMachinePowerState, applyChanges bool) {
+			in := poweredOffInput("eth0", "eth1", "eth2")
+			in.MutableNetworks = true
+			in.PowerState = powerState
+			in.ApplyChanges = applyChanges
+
+			info := newInfo()
+			network.MatchInterfaces(ctx, info)
+			proposed := network.ProposedActions(info, in)
+			Expect(proposed).ToNot(BeEmpty())
+
+			// BuildPlan assigns the temporary device key of an added card
+			// while it composes the card, which ProposedActions does not do.
+			p := network.BuildPlan(info, in)
+			planned := append([]network.Action(nil), p.Actions...)
+			for i := range planned {
+				planned[i].DeviceKey = 0
+			}
+			Expect(proposed).To(Equal(planned))
+		},
+		Entry("powered off", vimtypes.VirtualMachinePowerStatePoweredOff, true),
+		Entry("powered on", vimtypes.VirtualMachinePowerStatePoweredOn, true),
+		Entry("suspended", vimtypes.VirtualMachinePowerStateSuspended, true),
+		Entry("changes not applied", vimtypes.VirtualMachinePowerStatePoweredOff, false),
+	)
+
+	It("Spec 021 T025: keeps an Add whose card is not composed", func() {
+		// A card that cannot be built is deferred with DeviceChangeFailed only
+		// while BuildPlan composes it, which ProposedActions does not do.
+		info := matchInfo([]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))})
+		in := poweredOffInput("eth0")
+		network.MatchInterfaces(ctx, info)
+
+		actions := network.ProposedActions(info, in)
+		Expect(actions).To(HaveLen(1))
+		Expect(actions[0].Kind).To(Equal(network.ActionAdd))
+	})
+
+	It("Spec 021 T025: proposes power-off deferrals while powered on", func() {
+		in := poweredOffInput("eth0", "eth1", "eth2")
+		in.MutableNetworks = true
+		in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+
+		info := newInfo()
+		network.MatchInterfaces(ctx, info)
+		actions := network.ProposedActions(info, in)
+
+		var got []string
+		for _, a := range actions {
+			name := a.Interface
+			if name == "" {
+				name = fmt.Sprintf("adapter-%d", a.Adapter)
+			}
+			got = append(got, fmt.Sprintf("%s=%s/%s", name, a.Kind, a.Reason))
+		}
+		Expect(got).To(Equal([]string{
+			"eth0=NoOp/" + network.PlanReasonAttachmentUnchanged,
+			"eth1=Deferred/" + network.PlanReasonPowerOffRequired,
+			"eth2=Deferred/" + network.PlanReasonPowerOffRequired,
+			"eth3=Deferred/" + network.PlanReasonProviderPending,
+			"adapter-4002=Deferred/" + network.PlanReasonPowerOffRequired,
+		}))
+	})
+
+	It("Spec 021 T025: does not mutate the observation", func() {
+		in := poweredOffInput("eth0", "eth1", "eth2")
+		in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+
+		info := newInfo()
+		network.MatchInterfaces(ctx, info)
+		before := newInfo()
+		network.MatchInterfaces(ctx, before)
+
+		_ = network.ProposedActions(info, in)
+		Expect(info.Interfaces).To(Equal(before.Interfaces))
+		Expect(info.Disposition).To(Equal(before.Disposition))
+		Expect(info.RetiringInterface).To(Equal(before.RetiringInterface))
+	})
+})
+
 var _ = Describe("DeviceChanges", Label(testlabels.API), func() {
 
 	var (

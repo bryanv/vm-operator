@@ -16,6 +16,7 @@ import (
 	pkgerr "github.com/vmware-tanzu/vm-operator/pkg/errors"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/vmlifecycle"
+	pkgrecord "github.com/vmware-tanzu/vm-operator/pkg/record"
 )
 
 // networkState returns the network reconcile state carried by vmCtx. When
@@ -196,6 +197,13 @@ func (s *Session) finishNetwork(
 	if !readiness.Ready() {
 		vmCtx.Logger.Info("Skipping bootstrap because the network is not ready",
 			"pending", readiness.PendingNames())
+		if st.Policy.InterfaceStatus {
+			// The config is informational, so failing to resolve it never
+			// fails a pass that is waiting for the network.
+			if err := s.publishSettledNetworkConfig(vmCtx, st, bootstrapData); err != nil {
+				vmCtx.Logger.Error(err, "Failed to publish the settled network configuration")
+			}
+		}
 		return nil
 	}
 
@@ -226,6 +234,37 @@ func (s *Session) finishNetwork(
 		vcVM,
 		vmCtx.MoVM.Config,
 		bootstrapArgs)
+}
+
+// publishSettledNetworkConfig updates status.network.config, without
+// running bootstrap, from the interfaces whose network configuration is
+// settled while others are not ready, e.g. while an added interface's
+// provider resource is pending or its Add waits for power-off. The
+// interfaces that are not settled are omitted rather than described by a
+// previous attachment, and the settled ones keep their resolved settings.
+// The result is the intended configuration, not proof that the guest
+// applied it.
+func (s *Session) publishSettledNetworkConfig(
+	vmCtx pkgctx.VirtualMachineContext,
+	st *network.ReconcileState,
+	bootstrapData vmlifecycle.BootstrapData) error {
+
+	bootstraps, err := network.SettledBootstrapsFromInfo(vmCtx, vmCtx.VM, st.Observed, st.Plan)
+	if err != nil {
+		return err
+	}
+
+	bootstrapArgs, err := vmlifecycle.GetBootstrapArgs(
+		vmCtx,
+		s.K8sClient,
+		bootstraps,
+		bootstrapData)
+	if err != nil {
+		return err
+	}
+
+	vmlifecycle.UpdateNetworkStatusConfig(vmCtx.VM, bootstrapArgs)
+	return nil
 }
 
 // retireNetworkResources retires the VM-owned provider resources, and
@@ -275,6 +314,17 @@ func (s *Session) retireNetworkResources(
 
 	if d := network.RetireRequeueAfter(st.Retirement); d > st.RequeueAfter {
 		st.RequeueAfter = d
+	}
+
+	if st.Policy.InterfaceStatus {
+		// The Event is emitted only when cleanup newly fails, not on every
+		// retry.
+		complete := st.Observed != nil && st.Observed.Complete
+		c := network.SetResourcesCleanedUpCondition(vmCtx.VM, st.Retirement, complete)
+		if c != nil && c.Reason == network.ResourcesCleanedUpReasonFailed {
+			pkgrecord.FromContext(vmCtx).Warnf(vmCtx.VM,
+				"NetworkResourceCleanupFailed", "%s", c.Message)
+		}
 	}
 }
 

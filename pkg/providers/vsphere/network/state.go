@@ -461,12 +461,13 @@ type Policy struct {
 // Each field is wired to pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 // by the last task of its delivery group. Until then, each field is a literal
 // false so the restructured code reproduces today's behavior even when the
-// capability is enabled.
+// capability is enabled. InterfaceStatus is wired.
 func PolicyFromContext(ctx context.Context) Policy {
+	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
 		LiveChanges:     false,
 		EditAttachments: false,
-		InterfaceStatus: false,
+		InterfaceStatus: on,
 		AdapterTypes:    false,
 		ChangeVersion:   false,
 	}
@@ -523,6 +524,12 @@ type Info struct {
 	// Disposition holds the disposition of every adapter, keyed by device
 	// key.
 	Disposition map[int32]AdapterDisposition
+
+	// RetiringInterface holds, for a Retiring adapter, the name of the
+	// interface that is no longer in the spec when the evidence that ties the
+	// adapter to it names it: an operation record, or the interface-name
+	// label of an orphaned provider resource. It is keyed by device key.
+	RetiringInterface map[int32]string
 
 	// Owned is the list of VM-owned provider resources from the list call.
 	// It never includes an external network interface.

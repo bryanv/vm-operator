@@ -1650,3 +1650,125 @@ var _ = Describe("BootstrapsFromInfo", Label(testlabels.API), func() {
 		Expect(bootstraps).To(BeEmpty())
 	})
 })
+
+var _ = Describe("SettledBootstrapsFromInfo", Label(testlabels.API), func() {
+	var (
+		ctx  context.Context
+		vm   *vmopv1.VirtualMachine
+		info *network.Info
+		plan *network.Plan
+	)
+
+	BeforeEach(func() {
+		ctx = pkgcfg.NewContextWithDefaultConfig()
+		vm = &vmopv1.VirtualMachine{
+			Spec: vmopv1.VirtualMachineSpec{
+				Network: &vmopv1.VirtualMachineNetworkSpec{
+					Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+						{Name: "eth0"},
+						{Name: "eth1"},
+						{Name: "eth2"},
+					},
+				},
+			},
+		}
+		info = &network.Info{
+			Enabled:  true,
+			Complete: true,
+			Interfaces: []network.InterfaceState{
+				{
+					Spec:     vm.Spec.Network.Interfaces[0],
+					Provider: network.Resolution{Phase: network.ResolutionReady},
+					Match:    network.Match{Kind: network.MatchPositional, AdapterKey: 4001},
+				},
+				{
+					Spec:     vm.Spec.Network.Interfaces[1],
+					Provider: network.Resolution{Phase: network.ResolutionPending},
+					Match:    network.Match{Kind: network.MatchNone},
+				},
+				{
+					Spec:     vm.Spec.Network.Interfaces[2],
+					Provider: network.Resolution{Phase: network.ResolutionReady},
+					Match:    network.Match{Kind: network.MatchIdentity, AdapterKey: 4000},
+				},
+			},
+			Adapters: []network.ObservedAdapter{
+				{Key: 4000, MAC: "00:50:56:00:00:01"},
+				{Key: 4001, MAC: "00:50:56:00:00:02"},
+			},
+		}
+		plan = &network.Plan{
+			Actions: []network.Action{
+				{Kind: network.ActionNoOp, Interface: "eth0", Adapter: 4001},
+				{Kind: network.ActionDeferred, Interface: "eth1"},
+				{Kind: network.ActionNoOp, Interface: "eth2", Adapter: 4000},
+			},
+		}
+	})
+
+	It("Spec 021 T025: returns only the ready interfaces in spec order with observed MAC addresses", func() {
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(HaveLen(2))
+		Expect(bootstraps[0].Name).To(Equal("eth0"))
+		Expect(bootstraps[0].MacAddress).To(Equal("00:50:56:00:00:02"))
+		Expect(bootstraps[1].Name).To(Equal("eth2"))
+		Expect(bootstraps[1].MacAddress).To(Equal("00:50:56:00:00:01"))
+	})
+
+	DescribeTable("Spec 021 T025: omits a ready interface whose action is not NoOp",
+		func(kind network.ActionKind) {
+			plan.Actions[0].Kind = kind
+			bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(bootstraps).To(HaveLen(1))
+			Expect(bootstraps[0].Name).To(Equal("eth2"))
+		},
+		Entry("Add", network.ActionAdd),
+		Entry("Replace", network.ActionReplace),
+		Entry("Deferred", network.ActionDeferred),
+	)
+
+	It("Spec 021 T025: omits an interface without a planned action", func() {
+		plan.Actions = plan.Actions[1:]
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(HaveLen(1))
+		Expect(bootstraps[0].Name).To(Equal("eth2"))
+	})
+
+	It("Spec 021 T025: omits an interface whose adapter has no MAC address", func() {
+		info.Adapters[1].MAC = ""
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(HaveLen(1))
+		Expect(bootstraps[0].Name).To(Equal("eth2"))
+	})
+
+	It("Spec 021 T025: omits a ready interface that claims no adapter", func() {
+		info.Interfaces[0].Match = network.Match{Kind: network.MatchNone}
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(HaveLen(1))
+		Expect(bootstraps[0].Name).To(Equal("eth2"))
+	})
+
+	It("Spec 021 T025: returns nil without a plan", func() {
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(BeNil())
+	})
+
+	It("Spec 021 T025: returns nil without an observation", func() {
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, nil, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(BeNil())
+	})
+
+	It("Spec 021 T025: returns nil when the network is disabled", func() {
+		info.Enabled = false
+		bootstraps, err := network.SettledBootstrapsFromInfo(ctx, vm, info, plan)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bootstraps).To(BeNil())
+	})
+})

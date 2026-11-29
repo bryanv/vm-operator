@@ -698,17 +698,13 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 			})
 		})
 
-		Context("LinuxPrep with network hot plug", func() {
+		Context("LinuxPrep with a network interface change", func() {
 			BeforeEach(func() {
-				skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.NetworkHotPlugCapabilityName)
 				skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
 			})
 
-			It("should not re-run customization after a network interface is added", Label("experimental"), func() {
-				const (
-					fullHashKey    = pkgconst.BootstrapHashCustomSpecAnnotationKey
-					partialHashKey = pkgconst.BootstrapHashCustomSpecWithoutNICsAnnotationKey
-				)
+			It("should re-run customization after a network interface is added", Label("experimental"), func() {
+				const hashKey = pkgconst.BootstrapHashCustomSpecAnnotationKey
 
 				ns := input.WCPNamespaceName
 				createAndVerifyVM(ctx, v1a2VM.DeepCopy())
@@ -732,18 +728,14 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 					firstStartTime = *info.StartTime
 				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for the first customization of VM %s", vmName)
 
-				By("Recording both customization hashes")
-				var firstHashes map[string]string
+				By("Recording the customization hash")
+				var firstHash string
 				Eventually(func(g Gomega) {
 					vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
 					g.Expect(err).ToNot(HaveOccurred())
-					g.Expect(vm.Annotations).To(HaveKeyWithValue(fullHashKey, Not(BeEmpty())))
-					g.Expect(vm.Annotations).To(HaveKeyWithValue(partialHashKey, Not(BeEmpty())))
-					firstHashes = map[string]string{
-						fullHashKey:    vm.Annotations[fullHashKey],
-						partialHashKey: vm.Annotations[partialHashKey],
-					}
-				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hashes", vmName)
+					g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+					firstHash = vm.Annotations[hashKey]
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hash", vmName)
 
 				By("Powering off the VM")
 				vmoperator.PowerOffVirtualMachineAndWait(ctx, config, svClusterClient, ns, vmName)
@@ -777,29 +769,26 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 				vmoperator.PowerOnVirtualMachineAndWait(ctx, config, svClusterClient, ns, vmName)
 				vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, vmName)
 
-				By("Verifying that only the full customization hash changed")
+				By("Verifying that the customization hash changed")
 				Eventually(func(g Gomega) {
 					vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
 					g.Expect(err).ToNot(HaveOccurred())
-					g.Expect(vm.Annotations).To(HaveKeyWithValue(partialHashKey, firstHashes[partialHashKey]))
-					g.Expect(vm.Annotations).To(HaveKeyWithValue(fullHashKey, Not(BeEmpty())))
-					g.Expect(vm.Annotations[fullHashKey]).ToNot(Equal(firstHashes[fullHashKey]))
-				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hashes", vmName)
+					g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+					g.Expect(vm.Annotations[hashKey]).ToNot(Equal(firstHash))
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s customization hash to change", vmName)
 
-				By("Verifying that vSphere did not customize the VM again")
-				var vmMO mo.VirtualMachine
-				Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"guest", "config.tools"}, &vmMO)).To(Succeed())
-				Expect(vmMO.Config).ToNot(BeNil())
-				Expect(vmMO.Config.Tools).ToNot(BeNil())
-				Expect(vmMO.Config.Tools.PendingCustomization).To(BeEmpty())
-				Expect(vmMO.Guest).ToNot(BeNil())
-				// After a power cycle without a new customization, vSphere may
-				// report the customization info without a start time. A start
-				// time that is set must still be the first customization's.
-				if info := vmMO.Guest.CustomizationInfo; info != nil && info.StartTime != nil {
-					Expect(info.StartTime.Equal(firstStartTime)).To(BeTrue(),
-						"customization start time changed from %s to %s", firstStartTime, *info.StartTime)
-				}
+				By("Verifying that vSphere customized the VM again")
+				Eventually(func(g Gomega) {
+					var vmMO mo.VirtualMachine
+					g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"guest"}, &vmMO)).To(Succeed())
+					g.Expect(vmMO.Guest).ToNot(BeNil())
+					info := vmMO.Guest.CustomizationInfo
+					g.Expect(info).ToNot(BeNil())
+					g.Expect(info.CustomizationStatus).To(Equal(string(types.GuestInfoCustomizationStatusTOOLSDEPLOYPKG_SUCCEEDED)))
+					g.Expect(info.StartTime).ToNot(BeNil())
+					g.Expect(info.StartTime.After(firstStartTime)).To(BeTrue(),
+						"customization start time %s is not after the first customization's %s", *info.StartTime, firstStartTime)
+				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s to be customized again", vmName)
 			})
 		})
 	})

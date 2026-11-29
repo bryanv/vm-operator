@@ -452,10 +452,6 @@ type Policy struct {
 	// adapter whose type does not match.
 	AdapterTypes bool
 
-	// NICsOutOfGOSCHash keeps NIC changes from triggering guest
-	// re-customization.
-	NICsOutOfGOSCHash bool
-
 	// ChangeVersion guards NIC reconfigure tasks with the VM ChangeVersion.
 	ChangeVersion bool
 }
@@ -465,16 +461,14 @@ type Policy struct {
 // Each field is wired to pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 // by the last task of its delivery group. Until then, each field is a literal
 // false so the restructured code reproduces today's behavior even when the
-// capability is enabled. NICsOutOfGOSCHash is wired.
+// capability is enabled.
 func PolicyFromContext(ctx context.Context) Policy {
-	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
-		LiveChanges:       false,
-		EditAttachments:   false,
-		InterfaceStatus:   false,
-		AdapterTypes:      false,
-		NICsOutOfGOSCHash: on,
-		ChangeVersion:     false,
+		LiveChanges:     false,
+		EditAttachments: false,
+		InterfaceStatus: false,
+		AdapterTypes:    false,
+		ChangeVersion:   false,
 	}
 	if fn, ok := ctx.Value(policyOverrideContextKey).(func(*Policy)); ok && fn != nil {
 		fn(&p)

@@ -17,12 +17,14 @@ import (
 
 // QueryConfigOptionEx retrieves the VirtualMachineConfigOption for the given
 // hardware version from the EnvironmentBrowser of the cluster identified by
-// clusterMoID.
+// clusterMoID. When guestIDs are given, the option's guest OS descriptors
+// are limited to them, which keeps the response small.
 func QueryConfigOptionEx(
 	ctx context.Context,
 	vimClient *vim25.Client,
 	clusterMoID string,
-	hardwareVersion string) (*vimtypes.VirtualMachineConfigOption, error) {
+	hardwareVersion string,
+	guestIDs ...string) (*vimtypes.VirtualMachineConfigOption, error) {
 
 	ccrRef := vimtypes.ManagedObjectReference{
 		Type:  "ClusterComputeResource",
@@ -42,7 +44,8 @@ func QueryConfigOptionEx(
 
 	eb := object.NewEnvironmentBrowser(vimClient, *cr.EnvironmentBrowser)
 	spec := &vimtypes.EnvironmentBrowserConfigOptionQuerySpec{
-		Key: hardwareVersion,
+		Key:     hardwareVersion,
+		GuestId: guestIDs,
 	}
 	opt, err := eb.QueryConfigOption(ctx, spec)
 	if err != nil {

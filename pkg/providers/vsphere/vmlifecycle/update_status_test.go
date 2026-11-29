@@ -2246,6 +2246,184 @@ var _ = Describe("UpdateStatus", func() {
 					})
 				})
 
+				Context("Spec 021 T031: live changes", func() {
+					const (
+						photonGuest = "vmwarePhoton64Guest"
+						winGuest    = "winNTGuest"
+					)
+
+					var resolved int
+
+					// liveEligibility returns the Eligibility of a guest on
+					// a host whose VirtualVmxnet3 is plugAndPlay and
+					// hot-removable.
+					liveEligibility := func(guestID string) network.Eligibility {
+						return network.NewEligibility(&vimtypes.VirtualMachineConfigOption{
+							GuestOSDescriptor: []vimtypes.GuestOsDescriptor{
+								{Id: photonGuest, SupportsHotPlugPCI: true},
+								{Id: winGuest, SupportsHotPlugPCI: false},
+							},
+							HardwareOptions: vimtypes.VirtualHardwareOption{
+								VirtualDeviceOption: []vimtypes.BaseVirtualDeviceOption{
+									&vimtypes.VirtualEthernetCardOption{
+										VirtualDeviceOption: vimtypes.VirtualDeviceOption{
+											Type:               "VirtualVmxnet3",
+											PlugAndPlay:        true,
+											HotRemoveSupported: true,
+										},
+									},
+								},
+							},
+						}, guestID)
+					}
+
+					// withEligibility turns live changes on and installs a
+					// ReconcileState that resolves e, as the provider does.
+					withEligibility := func(e network.Eligibility) {
+						data.NetworkPolicy.LiveChanges = true
+						st := &network.ReconcileState{Policy: data.NetworkPolicy}
+						st.SetEligibilityResolver(func() network.Eligibility {
+							resolved++
+							return e
+						})
+						vmCtx.Context = network.WithContext(vmCtx.Context, st)
+					}
+
+					const powerOffAdvice = "Set spec.powerState to PoweredOff, wait for the change to apply, then set it to PoweredOn"
+
+					BeforeEach(func() {
+						resolved = 0
+						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionReady}
+						noAdapterYet()
+					})
+
+					When("an Add is eligible", func() {
+						BeforeEach(func() {
+							withEligibility(liveEligibility(photonGuest))
+						})
+
+						It("Spec 021 T031: does not report PowerOffRequired", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+							Expect(resolved).To(Equal(1))
+						})
+					})
+
+					When("an Add is not eligible", func() {
+						BeforeEach(func() {
+							withEligibility(liveEligibility(winGuest))
+						})
+
+						It("Spec 021 T031: reports PowerOffRequired with the reason", func() {
+							c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+							Expect(c.Status).To(Equal(metav1.ConditionFalse))
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(ContainSubstring(
+								"requires the VM to be powered off because guest ID winNTGuest does not support PCI hot plug"))
+							Expect(c.Message).To(HaveSuffix(powerOffAdvice))
+						})
+					})
+
+					When("the eligibility could not be resolved", func() {
+						BeforeEach(func() {
+							withEligibility(network.UnknownEligibility(fmt.Errorf("boom")))
+						})
+
+						It("Spec 021 T031: reports PowerOffRequired", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+						})
+					})
+
+					When("live changes are on and the context has no state", func() {
+						BeforeEach(func() {
+							data.NetworkPolicy.LiveChanges = true
+						})
+
+						It("Spec 021 T031: reports PowerOffRequired", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+						})
+					})
+
+					When("live changes are off", func() {
+						BeforeEach(func() {
+							st := &network.ReconcileState{}
+							st.SetEligibilityResolver(func() network.Eligibility {
+								resolved++
+								return liveEligibility(photonGuest)
+							})
+							vmCtx.Context = network.WithContext(vmCtx.Context, st)
+						})
+
+						It("Spec 021 T031: reports PowerOffRequired without resolving eligibility", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+							Expect(resolved).To(BeZero())
+						})
+					})
+
+					DescribeTable("the advice of a change that waits for power-off",
+						func(spec vmopv1.VirtualMachinePowerState, advice string) {
+							vmCtx.VM.Spec.PowerState = spec
+							Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+							c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(HaveSuffix(advice))
+						},
+						Entry("Spec 021 T031: is to power cycle when PoweredOn",
+							vmopv1.VirtualMachinePowerStateOn, powerOffAdvice),
+						Entry("Spec 021 T031: is to power cycle when empty",
+							vmopv1.VirtualMachinePowerState(""), powerOffAdvice),
+						Entry("Spec 021 T031: waits for the requested power-off",
+							vmopv1.VirtualMachinePowerStateOff,
+							"spec.powerState requests PoweredOff; the change applies once the VM is powered off"),
+						Entry("Spec 021 T031: keeps the power cycle advice when Suspended",
+							vmopv1.VirtualMachinePowerStateSuspended, powerOffAdvice),
+					)
+
+					When("an eligible Add waits because power-off is requested", func() {
+						BeforeEach(func() {
+							withEligibility(liveEligibility(photonGuest))
+							vmCtx.VM.Spec.PowerState = vmopv1.VirtualMachinePowerStateOff
+						})
+
+						It("Spec 021 T031: reports PowerOffRequired for the requested state", func() {
+							c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(ContainSubstring("PoweredOff"))
+							Expect(c.Message).To(HaveSuffix(
+								"spec.powerState requests PoweredOff; the change applies once the VM is powered off"))
+						})
+					})
+
+					When("an adapter that no interface owns waits for power-off", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 021 T031: uses the power cycle advice when PoweredOn", func() {
+							Expect(unnamed().Conditions[0].Message).To(HaveSuffix(powerOffAdvice))
+						})
+
+						When("spec.powerState requests PoweredOff", func() {
+							BeforeEach(func() {
+								vmCtx.VM.Spec.PowerState = vmopv1.VirtualMachinePowerStateOff
+							})
+
+							It("Spec 021 T031: waits for the requested power-off", func() {
+								c := unnamed().Conditions[0]
+								Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+								Expect(c.Message).To(ContainSubstring("it is removed once the VM is powered off. "))
+								Expect(c.Message).To(HaveSuffix(
+									"spec.powerState requests PoweredOff; the change applies once the VM is powered off"))
+							})
+						})
+					})
+				})
+
 				When("the provider of an interface that needs an adapter is pending", func() {
 					BeforeEach(func() {
 						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionPending}

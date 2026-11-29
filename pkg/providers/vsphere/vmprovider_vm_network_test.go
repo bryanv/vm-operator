@@ -1653,6 +1653,65 @@ func vmNetworkTests() {
 						})
 					})
 
+					// Spec 021 T031: vcsim's configuration option does not set
+					// PlugAndPlay or SupportsHotPlugPCI, so the real resolver
+					// reports every live change as unsupported. The pass
+					// still resolves the option through the cluster's
+					// environment browser without failing, and the added
+					// interface waits for power-off instead of being added.
+					Context("Spec 021 T031: live changes with the real eligibility resolver", func() {
+						BeforeEach(func() {
+							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+								p.InterfaceStatus = true
+								p.LiveChanges = true
+							})
+						})
+
+						It("Spec 021 T031: defers an Add that is not eligible on vcsim", func() {
+							vcVM := createPoweredOnVM()
+
+							addPendingInterface()
+							Expect(pkgerr.IsRequeueError(createOrUpdateVM(ctx, vmProvider, vm))).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[1], 1)
+
+							err := createOrUpdateVM(ctx, vmProvider, vm)
+							if err != nil {
+								Expect(pkgerr.IsNoRequeueError(err)).To(BeFalse(), "err: %v", err)
+							}
+
+							devList, err := vcVM.Device(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							Expect(devList.SelectByType(&vimtypes.VirtualEthernetCard{})).To(HaveLen(1))
+							Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+
+							Expect(vm.Status.Network).ToNot(BeNil())
+							var found bool
+							for _, i := range vm.Status.Network.Interfaces {
+								if i.Name != interfaceName1 {
+									continue
+								}
+								found = true
+								c := conditions.Conditions(i.Conditions).Get(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+								Expect(c).ToNot(BeNil())
+								Expect(c.Status).To(Equal(metav1.ConditionFalse))
+								Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+								Expect(c.Message).To(ContainSubstring("because"))
+								if networkEnv == builder.NetworkEnvVDS {
+									Expect(c.Message).To(ContainSubstring(
+										"guest ID otherLinuxGuest does not support PCI hot plug"))
+								} else {
+									Expect(c.Message).To(ContainSubstring(
+										"supported only with vSphere Distributed Switch networking"))
+								}
+								// The query itself worked: the verdict is not
+								// a resolution failure.
+								Expect(c.Message).ToNot(ContainSubstring("could not be read"))
+								Expect(c.Message).ToNot(ContainSubstring("not known"))
+							}
+							Expect(found).To(BeTrue())
+						})
+					})
+
 					// Spec 021 T025: while an interface is pending, the
 					// status.network.config of the settled interfaces is still
 					// published, without bootstrap, and the pending interface

@@ -534,6 +534,9 @@ func reconcileStatusGuest(
 
 	if data.NetworkPolicy.InterfaceStatus {
 		features := pkgcfg.FromContext(vmCtx).Features
+		st, _ := network.FromContext(vmCtx)
+		planInput := network.NewPlanInput(vmCtx, st, vmCtx.VM, vmCtx.MoVM)
+		planInput.Policy = data.NetworkPolicy
 		updateSpecFirstNetworkStatus(
 			vmCtx.VM,
 			vmCtx.MoVM,
@@ -544,13 +547,7 @@ func reconcileStatusGuest(
 				// The planner's decision for the same observation, so that
 				// status reports a change that waits for power-off as the
 				// planner defers it, including on a pass that does not plan.
-				actions: network.ProposedActions(data.NetworkInfo, network.PlanInput{
-					Policy:          data.NetworkPolicy,
-					PowerState:      vmCtx.MoVM.Runtime.PowerState,
-					ApplyChanges:    true,
-					MutableNetworks: features.MutableNetworks,
-					UnitNumbers:     features.VMNetworkUnitNumbers,
-				}),
+				actions: network.ProposedActions(data.NetworkInfo, planInput),
 				emit: func(e interfaceEvent) {
 					recorder := vmoprecord.FromContext(vmCtx)
 					if e.warning {
@@ -1831,7 +1828,7 @@ func buildSpecFirstInterfaceStatuses(
 		provider := providerReadyCondition(iface)
 		hardware := hardwareReadyCondition(iface, a, ok)
 		if action, ok := interfaceAction(opts.actions, iface.Spec.Name); ok {
-			hardware = powerOffRequiredCondition(hardware, action)
+			hardware = powerOffRequiredCondition(hardware, action, nextPowerOffStep(vm))
 		}
 		s.Conditions = interfaceConditions(
 			prevConditions[s.Name],
@@ -1867,7 +1864,7 @@ func buildSpecFirstInterfaceStatuses(
 			s.Conditions = interfaceConditions(
 				prevAdapterConditions[a.Key],
 				vm.Generation,
-				retiringHardwareCondition(a, info.RetiringInterface[a.Key], action))
+				retiringHardwareCondition(a, info.RetiringInterface[a.Key], action, nextPowerOffStep(vm)))
 			st.events = append(st.events, transitionEvents(
 				fmt.Sprintf("Adapter %d", a.Key),
 				prevAdapterConditions[a.Key], s.Conditions)...)
@@ -2127,6 +2124,19 @@ var powerOffAdvice = fmt.Sprintf(
 	"Set spec.powerState to %s, wait for the change to apply, then set it to %s",
 	vmopv1.VirtualMachinePowerStateOff, vmopv1.VirtualMachinePowerStateOn)
 
+// nextPowerOffStep returns the next action for a change that waits for
+// power-off: powerOffAdvice, unless spec.powerState already requests
+// PoweredOff, in which case the change applies once the VM is powered off. A
+// requested suspend does not apply the change, so it keeps powerOffAdvice.
+func nextPowerOffStep(vm *vmopv1.VirtualMachine) string {
+	if vm.Spec.PowerState != vmopv1.VirtualMachinePowerStateOff {
+		return powerOffAdvice
+	}
+	return fmt.Sprintf(
+		"spec.powerState requests %s; the change applies once the VM is powered off",
+		vmopv1.VirtualMachinePowerStateOff)
+}
+
 // interfaceAction returns the proposed action for the named desired
 // interface.
 func interfaceAction(actions []network.Action, name string) (network.Action, bool) {
@@ -2154,7 +2164,8 @@ func adapterAction(actions []network.Action, key int32) (network.Action, bool) {
 // until the VM is powered off. Otherwise, it returns hardware unchanged.
 func powerOffRequiredCondition(
 	hardware *metav1.Condition,
-	action network.Action) *metav1.Condition {
+	action network.Action,
+	advice string) *metav1.Condition {
 
 	if action.Kind != network.ActionDeferred || action.Reason != network.PlanReasonPowerOffRequired {
 		return hardware
@@ -2162,7 +2173,7 @@ func powerOffRequiredCondition(
 	return conditions.FalseCondition(
 		vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
 		network.PlanReasonPowerOffRequired,
-		"%s. %s", capitalize(action.Message), powerOffAdvice)
+		"%s. %s", capitalize(action.Message), advice)
 }
 
 // retiringHardwareCondition returns the HardwareReady condition of an
@@ -2173,7 +2184,8 @@ func powerOffRequiredCondition(
 func retiringHardwareCondition(
 	a network.ObservedAdapter,
 	name string,
-	action network.Action) *metav1.Condition {
+	action network.Action,
+	advice string) *metav1.Condition {
 
 	const t = vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady
 
@@ -2190,7 +2202,7 @@ func retiringHardwareCondition(
 
 	if action.Kind == network.ActionDeferred && action.Reason == network.PlanReasonPowerOffRequired {
 		return conditions.FalseCondition(t, network.PlanReasonPowerOffRequired,
-			"%s; it is removed once the VM is powered off. %s", b.String(), powerOffAdvice)
+			"%s; it is removed once the VM is powered off. %s", b.String(), advice)
 	}
 	return conditions.FalseCondition(t, network.PlanReasonRemovalPending,
 		"%s; it is being removed", b.String())

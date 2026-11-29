@@ -692,6 +692,21 @@ func unitTestsReconcile() {
 					It("Not included in Subsets", func() {
 						Expect(endpoints.Subsets).To(BeEmpty())
 					})
+
+					It("Spec 021 T029: is added to Subsets again once the primary IP returns", func() {
+						Expect(endpoints.Subsets).To(BeEmpty())
+
+						vm := &vmopv1.VirtualMachine{}
+						Expect(ctx.Client.Get(ctx, client.ObjectKeyFromObject(vm1), vm)).To(Succeed())
+						vm.Status.Network.PrimaryIP4 = "1.1.1.1"
+						Expect(ctx.Client.Status().Update(ctx, vm)).To(Succeed())
+
+						Expect(reconciler.ReconcileNormal(vmServiceCtx)).To(Succeed())
+						Expect(ctx.Client.Get(ctx, objKey, endpoints)).To(Succeed())
+						Expect(endpoints.Subsets).To(HaveLen(1))
+						Expect(endpoints.Subsets[0].Addresses).To(HaveLen(1))
+						assertEPAddrFromVM(endpoints.Subsets[0].Addresses[0], vm)
+					})
 				})
 			})
 

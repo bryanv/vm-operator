@@ -712,6 +712,74 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 			}))
 		})
 
+		It("Spec 021 T025: names the removed interface of a retiring adapter from its orphan label", func() {
+			info = withOwned(
+				matchInfo(
+					[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+					dvpgCard(4000, 7, matchPGA),
+					dvpgCard(4001, 8, matchPGB),
+					dvpgCard(4002, 9, matchPGC)),
+				orphanNetOP("vm-net-b-eth1", "eth1", matchPGB))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.RetiringInterface).To(Equal(map[int32]string{4001: "eth1"}))
+		})
+
+		It("Spec 021 T025: does not name the removed interface of a retiring adapter whose orphan has no label", func() {
+			// The resource name is not parsed for the interface name.
+			info = withOwned(
+				matchInfo(
+					[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+					dvpgCard(4000, 7, matchPGA),
+					dvpgCard(4001, 8, matchPGB)),
+				orphanNetOP("vm-net-b-eth1", "", matchPGB))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.Disposition[4001]).To(Equal(network.AdapterDispositionRetiring))
+			Expect(info.RetiringInterface).To(BeEmpty())
+		})
+
+		It("Spec 021 T025: names the removed interface when every matching orphan names it", func() {
+			info = withOwned(
+				matchInfo(
+					[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+					dvpgCard(4000, 7, matchPGA),
+					dvpgCard(4001, 8, matchPGB)),
+				orphanNetOP("vm-net-b-eth1-a", "eth1", matchPGB),
+				orphanNetOP("vm-net-b-eth1-b", "eth1", matchPGB))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.RetiringInterface).To(Equal(map[int32]string{4001: "eth1"}))
+		})
+
+		It("Spec 021 T025: does not name the removed interface when matching orphans name different interfaces", func() {
+			info = withOwned(
+				matchInfo(
+					[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+					dvpgCard(4000, 7, matchPGA),
+					dvpgCard(4001, 8, matchPGB)),
+				orphanNetOP("vm-net-b-eth1", "eth1", matchPGB),
+				orphanNetOP("vm-net-b-eth2", "eth2", matchPGB))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.Disposition[4001]).To(Equal(network.AdapterDispositionRetiring))
+			Expect(info.RetiringInterface).To(BeEmpty())
+		})
+
+		It("Spec 021 T025: does not name the removed interface when any matching orphan has no label", func() {
+			info = withOwned(
+				matchInfo(
+					[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+					dvpgCard(4000, 7, matchPGA),
+					dvpgCard(4001, 8, matchPGB)),
+				orphanNetOP("vm-net-b-eth1", "eth1", matchPGB),
+				orphanNetOP("vm-net-b-legacy", "", matchPGB))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.Disposition[4001]).To(Equal(network.AdapterDispositionRetiring))
+			Expect(info.RetiringInterface).To(BeEmpty())
+		})
+
 		Context("an unreferenced external network interface", func() {
 			external := func(name, ifaceLabel, pg string) ctrlclient.Object {
 				obj := orphanNetOP(name, ifaceLabel, pg)
@@ -1015,6 +1083,18 @@ var _ = Describe("MatchInterfaces", Label(testlabels.API), func() {
 				4000: network.AdapterDispositionRetiring,
 				4001: network.AdapterDispositionClaimed,
 			}))
+		})
+
+		It("Spec 021 T025: names the removed interface of a retiring adapter from its record", func() {
+			restore = network.SetAdapterRecordInterfaceForTest(recordsFor(map[int32]string{4000: "eth9"}))
+
+			info = matchInfo(
+				[]network.InterfaceState{phaseIface("eth0", network.ResolutionPending)},
+				dvpgCard(4000, 7, matchPGA),
+				dvpgCard(4001, 8, matchPGA))
+			network.MatchInterfaces(ctx, info)
+
+			Expect(info.RetiringInterface).To(Equal(map[int32]string{4000: "eth9"}))
 		})
 	})
 

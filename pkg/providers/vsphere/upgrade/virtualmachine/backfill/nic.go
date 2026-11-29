@@ -16,7 +16,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
-	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
+	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 	pkglog "github.com/vmware-tanzu/vm-operator/pkg/log"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	pkgrecord "github.com/vmware-tanzu/vm-operator/pkg/record"
@@ -279,15 +279,18 @@ const NICUnitNumberBackfillAmbiguous = "NICUnitNumberBackfillAmbiguous"
 //
 //  0. A numbered interface (spec unit number set) is matched only by its unit
 //     number, to the unclaimed device at exactly that slot. If no device sits
-//     there, the interface is not matched and does not fall back to hodgepodge
-//     matching. The device is claimed either way, so the zip below cannot
+//     there, the interface is not matched and does not fall back to provider
+//     evidence matching. The device is claimed either way, so the zip below cannot
 //     hand it to a different interface.
 //
-//  1. Hodgepodge matching for unnumbered interfaces, via the network package's
-//     provider-dispatched matcher (network.FindMatchingEthCardForInterfaceSpec),
-//     the same MAC / ExternalID / backing criteria the reconcile-time matching
-//     uses (FindMatchingEthCard / MapEthernetDevicesToSpecIdx). A returned index
-//     is a unique, provider-approved match among the unclaimed devices. When the
+//  1. Provider evidence matching for unnumbered interfaces, via the network
+//     package's shared matcher (network.MatchInterfaces, through
+//     network.Observe), which status, boot options, and device reconciliation
+//     also use. An interface claims the device that its operation record, its
+//     provider resource's attachment (MAC, ExternalID, and backing), or an
+//     orphaned provider resource for the same interface identifies. An
+//     interface that references an external network interface is matched by
+//     that resource. The matcher's positional claims are not used. When the
 //     client is nil, this step is skipped entirely.
 //
 //  2. A positional zip of the remaining unmatched spec interfaces against
@@ -330,7 +333,7 @@ func NICUnitNumbersFromMoVM(
 		return false
 	}
 
-	// The ethernet device list the provider-dispatched matcher consumes; its
+	// The ethernet device list the shared matcher is given; its
 	// indices are the ones claimedDevs tracks. SR-IOV cards are excluded:
 	// they sit outside the NICUnitNumberFirst..NICUnitNumberMax range, so no
 	// unit number is recorded for them and they must not claim a device in
@@ -365,64 +368,32 @@ func NICUnitNumbersFromMoVM(
 	}
 
 	var (
-		claimedDevs   = make([]bool, len(ethDevs))
-		hodgepodgeIdx = make([]bool, len(vm.Spec.Network.Interfaces))
-		mutated       bool
-		zipMatched    []string
+		claimedDevs = make([]bool, len(ethDevs))
+		matchedIdx  = make([]bool, len(vm.Spec.Network.Interfaces))
+		mutated     bool
+		zipMatched  []string
 	)
 
-	claimByUnitNumber(vm.Spec.Network.Interfaces, ethDevs, claimedDevs, hodgepodgeIdx)
+	claimByUnitNumber(vm.Spec.Network.Interfaces, ethDevs, claimedDevs, matchedIdx)
 
-	// Pass 1: provider-dispatched hodgepodge matching for unnumbered
-	// interfaces. A nil client cannot resolve provider CRs; skip the pass
-	// rather than panic (the zip below still records observed slots, with
-	// its ambiguity event).
+	// Pass 1: provider evidence matching for unnumbered interfaces, using the
+	// network package's shared matcher (network.MatchInterfaces via
+	// network.Observe), the same matching status, boot options, and device
+	// reconciliation use. A nil client cannot read provider resources; skip
+	// the pass rather than panic (the zip below still records observed slots,
+	// with its ambiguity event).
 	if client != nil {
-		vmCtx := pkgctx.NewVirtualMachineContext(ctx, vm)
-
-		// Match against only the devices not yet claimed by an earlier
-		// interface, mirroring MapEthernetDevicesToSpecIdx's consumption of
-		// each matched card before the next lookup: without this, two
-		// interfaces whose criteria both match the same card (e.g. two
-		// same-network Named interfaces without MACs) would both match the
-		// first device. unclaimedIdx maps positions in unclaimedDevs back to
-		// their indices in ethDevs.
-		unclaimedIdx := make([]int, 0, len(ethDevs))
-		unclaimedDevs := make([]vimtypes.BaseVirtualDevice, 0, len(ethDevs))
-		rebuildUnclaimed := func() {
-			unclaimedIdx = unclaimedIdx[:0]
-			unclaimedDevs = unclaimedDevs[:0]
-			for j := range ethDevs {
-				if !claimedDevs[j] {
-					unclaimedIdx = append(unclaimedIdx, j)
-					unclaimedDevs = append(unclaimedDevs, ethDevs[j])
-				}
-			}
-		}
-		rebuildUnclaimed()
-
-		for i := range vm.Spec.Network.Interfaces {
+		for i, devIdx := range matchByProviderEvidence(ctx, client, vm, moVM, ethDevs) {
 			iface := &vm.Spec.Network.Interfaces[i]
 
-			// Numbered interfaces were matched in pass 0 and never fall back.
-			if iface.UnitNumber != nil {
+			// Numbered interfaces were matched in pass 0 and never fall back,
+			// and a device pass 0 claimed is not available.
+			if iface.UnitNumber != nil || devIdx < 0 || claimedDevs[devIdx] {
 				continue
 			}
 
-			if len(unclaimedDevs) == 0 {
-				break
-			}
-
-			matchingIdx := network.FindMatchingEthCardForInterfaceSpec(
-				vmCtx, client, *iface, unclaimedDevs)
-			if matchingIdx < 0 {
-				continue
-			}
-
-			devIdx := unclaimedIdx[matchingIdx]
 			claimedDevs[devIdx] = true
-			hodgepodgeIdx[i] = true
-			rebuildUnclaimed()
+			matchedIdx[i] = true
 
 			if recordEthDeviceUnitNumber(
 				ctx, iface, ethDevs[devIdx], occupiedUnits) {
@@ -431,7 +402,7 @@ func NICUnitNumbersFromMoVM(
 		}
 	} else {
 		pkglog.FromContextOrDefault(ctx).V(4).Info(
-			"Skipping NIC unit number hodgepodge matching: no client")
+			"Skipping NIC unit number provider evidence matching: no client")
 	}
 
 	// Reserve every unclaimed device whose observed slot is already declared
@@ -456,7 +427,7 @@ func NICUnitNumbersFromMoVM(
 	// zip candidates.
 	for i := range vm.Spec.Network.Interfaces {
 		iface := &vm.Spec.Network.Interfaces[i]
-		if hodgepodgeIdx[i] || iface.UnitNumber != nil {
+		if matchedIdx[i] || iface.UnitNumber != nil {
 			continue
 		}
 
@@ -491,10 +462,82 @@ func NICUnitNumbersFromMoVM(
 	return mutated
 }
 
+// matchByProviderEvidence returns, for each spec.network.interfaces entry, the
+// index in ethDevs of the device that the shared network matcher claims for
+// it through provider evidence, i.e. an operation record, the attachment
+// identity, or an orphaned provider resource for the same interface, and -1
+// otherwise. A positional claim is not returned: the backfill's own zip is the
+// last resort, and only the zip reports the ambiguity.
+//
+// The matcher is given only ethDevs, so it never claims a device the backfill
+// excludes, such as an SR-IOV card. Numbered interfaces are always matched
+// only by unit number, as in the backfill's pass 0, and the interfaces are
+// matched even when spec.network.disabled is true, because the backfill is
+// driven by the spec's interface list. An interface that references an
+// external network interface is matched by that resource, as at reconcile
+// time.
+func matchByProviderEvidence(
+	ctx context.Context,
+	client ctrlclient.Client,
+	vm *vmopv1.VirtualMachine,
+	moVM mo.VirtualMachine,
+	ethDevs object.VirtualDeviceList) []int {
+
+	result := make([]int, len(vm.Spec.Network.Interfaces))
+	for i := range result {
+		result[i] = -1
+	}
+
+	// Derive a context rather than updating the shared config in place.
+	cfg := pkgcfg.FromContext(ctx)
+	cfg.Features.VMNetworkUnitNumbers = true
+	matchCtx := pkgcfg.WithContext(ctx, cfg)
+
+	matchVM := vm.DeepCopy()
+	matchVM.Spec.Network.Disabled = false
+
+	configInfo := *moVM.Config
+	configInfo.Hardware.Device = ethDevs
+	matchMoVM := moVM
+	matchMoVM.Config = &configInfo
+
+	// Observe rather than ObservedInfo: the reconcile's snapshot was computed
+	// from the unfiltered devices and the unmodified network spec.
+	info := network.Observe(matchCtx, network.ObserveInput{
+		Client: client,
+		VM:     matchVM,
+		MoVM:   matchMoVM,
+	})
+	if info == nil || len(info.Interfaces) != len(result) {
+		return result
+	}
+
+	devIdxByKey := make(map[int32]int, len(ethDevs))
+	for j, dev := range ethDevs {
+		devIdxByKey[dev.GetVirtualDevice().Key] = j
+	}
+
+	for i, iface := range info.Interfaces {
+		switch iface.Match.Kind {
+		case network.MatchRecord, network.MatchIdentity, network.MatchOrphan:
+			if j, ok := devIdxByKey[iface.Match.AdapterKey]; ok {
+				result[i] = j
+			}
+		case network.MatchUnitNumber:
+			// Pass 0 already claimed this device.
+		case network.MatchPositional, network.MatchAmbiguous, network.MatchNone:
+			// Left to the backfill's own zip.
+		}
+	}
+
+	return result
+}
+
 // claimByUnitNumber is pass 0 of NICUnitNumbersFromMoVM. Each numbered
 // interface claims the unclaimed device at exactly its spec unit number, and
 // is marked as matched in matchedIdx. An interface with no device at its unit
-// is left unmatched: it does not fall back to hodgepodge matching, and the zip
+// is left unmatched: it does not fall back to provider evidence matching, and
+// the zip
 // never pairs it either.
 func claimByUnitNumber(
 	ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec,

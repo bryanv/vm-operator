@@ -326,7 +326,7 @@ func ProposedActions(info *Info, in PlanInput) []Action {
 
 	var actions []Action
 	for _, iface := range info.Interfaces {
-		actions = append(actions, decideInterface(iface, in))
+		actions = append(actions, decideInterface(info, iface, in))
 	}
 	for _, a := range info.Adapters {
 		if action, ok := decideAdapter(info, a); ok {
@@ -395,6 +395,11 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 	for i, action := range p.Actions {
 		switch action.Kind {
 		case ActionAdd, ActionReplace, ActionEdit:
+			if action.Kind == ActionEdit && usesAttachmentEdit(info, info.Interfaces[i], in) {
+				// An attachment Edit edits the observed card and takes the
+				// backing itself, so no new card is built.
+				continue
+			}
 			card, err := buildPlannedAdd(info.Interfaces[i], in)
 			if err != nil {
 				p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, err.Error())
@@ -432,7 +437,20 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 		case ActionAdd, ActionReplace:
 			p.Actions[i].DeviceKey = p.changes.Add(newCards[i])
 		case ActionEdit:
-			if err := p.legacyAttachmentEdit(adapters[action.Adapter], newCards[i]); err != nil {
+			var err error
+			if iface := info.Interfaces[i]; usesAttachmentEdit(info, iface, in) {
+				_, err = BuildAttachmentEdit(p.changes, adapters[action.Adapter], AttachmentEditInput{
+					Target:     iface.Provider.Target,
+					Backing:    in.CardBackings[iface.Spec.Name],
+					PowerState: in.PowerState,
+					// The ready attachment is connected in the same Edit,
+					// without restoring previous connection settings.
+					Reconnect: true,
+				})
+			} else {
+				err = p.legacyAttachmentEdit(adapters[action.Adapter], newCards[i])
+			}
+			if err != nil {
 				p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, err.Error())
 			}
 		case ActionNoOp, ActionDisconnect, ActionRemove, ActionDeferred:
@@ -444,7 +462,7 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 
 // decideInterface decides the action for one desired interface, before
 // eligibility is considered.
-func decideInterface(iface InterfaceState, in PlanInput) Action {
+func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 	r := iface.Provider
 	m := iface.Match
 	action := Action{Interface: iface.Spec.Name}
@@ -526,7 +544,7 @@ func decideInterface(iface InterfaceState, in PlanInput) Action {
 			m.AdapterKey)
 	case AttachmentChangeReplacement:
 		action.Reason = PlanReasonAttachmentPending
-		if attachmentEditAllowed(m.Kind, in) {
+		if attachmentEditAllowed(info, iface, in) {
 			action.Kind = ActionEdit
 			action.Message = fmt.Sprintf(
 				"edit adapter %d to attach network interface %q to its desired network",
@@ -550,15 +568,20 @@ func decideInterface(iface InterfaceState, in PlanInput) Action {
 // an in-place change of an adapter's attachment from position alone, so a
 // positional replacement is always Remove+Add, as today's unmatched case is.
 // This holds even when Policy.EditAttachments is enabled.
-func attachmentEditAllowed(kind MatchKind, in PlanInput) bool {
-	switch kind {
+//
+// When usesAttachmentEdit holds, an attachment Edit (BuildAttachmentEdit) is
+// planned. Otherwise today's rules apply unchanged: only the same-name orphan
+// edit is planned, and only with MutableNetworks, the only case today's code
+// lists the orphaned provider resources.
+func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool {
+	if usesAttachmentEdit(info, iface, in) {
+		return true
+	}
+
+	switch iface.Match.Kind {
 	case MatchOrphan:
-		// Today's same-name orphan edit is planned only with MutableNetworks,
-		// the only case today's code lists the orphaned provider resources.
-		// TODO(T026): Also permit the Edit with Policy.EditAttachments.
 		return in.MutableNetworks
 	case MatchUnitNumber, MatchRecord, MatchIdentity:
-		// TODO(T026): Permit the Edit with Policy.EditAttachments.
 		return false
 	case MatchPositional:
 		// Never; see above.
@@ -566,6 +589,65 @@ func attachmentEditAllowed(kind MatchKind, in PlanInput) bool {
 	case MatchNone, MatchAmbiguous:
 	}
 	return false
+}
+
+// usesAttachmentEdit reports whether an attachment replacement of the
+// interface's claimed adapter is planned as an attachment Edit
+// (BuildAttachmentEdit). Decide and compose both use it, so an Edit is
+// composed with the builder it was decided for. It holds only for what
+// research R10 validated, so every other case keeps today's behavior:
+//
+//   - Policy.EditAttachments is enabled.
+//   - The claim is by unit number, operation record, identity, or orphan; a
+//     positional claim is never edited.
+//   - The interface's provider is VDS, the target and the observed adapter
+//     are both on a distributed portgroup, and the adapter is a VMXNET3 or
+//     E1000e card.
+//   - The adapter has no external ID, or the target sets one. A provider
+//     that sets none would keep a previous provider's external ID, because
+//     an empty value is not an authoritative clear yet.
+//   - The Edit can be built for a powered-off VM (ValidateAttachmentEdit). A
+//     running VM's Edit is deferred until it is powered off (deferLive).
+func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
+	if !in.Policy.EditAttachments || iface.Provider.Ref.Type != pkgcfg.NetworkProviderTypeVDS {
+		return false
+	}
+	switch iface.Match.Kind {
+	case MatchOrphan, MatchUnitNumber, MatchRecord, MatchIdentity:
+	case MatchPositional, MatchNone, MatchAmbiguous:
+		return false
+	}
+
+	target := iface.Provider.Target
+	if target == nil || target.Backing.Kind != BackingKindDVPortgroup {
+		return false
+	}
+
+	var a ObservedAdapter
+	found := false
+	for _, o := range info.Adapters {
+		if o.Key == iface.Match.AdapterKey {
+			a, found = o, true
+			break
+		}
+	}
+	if !found || a.Attachment.Backing.Kind != BackingKindDVPortgroup {
+		return false
+	}
+
+	switch a.device.(type) {
+	case *vimtypes.VirtualVmxnet3, *vimtypes.VirtualE1000e:
+	default:
+		return false
+	}
+
+	if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value != "" {
+		if want := target.ExternalID; want.Op != IntentSet || want.Value == "" {
+			return false
+		}
+	}
+
+	return ValidateAttachmentEdit(a, target, vimtypes.VirtualMachinePowerStatePoweredOff) == nil
 }
 
 // decideAdapter decides the action for an adapter that no desired interface

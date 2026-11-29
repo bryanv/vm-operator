@@ -1994,6 +1994,53 @@ func vmNetworkTests() {
 						})
 					})
 
+					Context("Spec 020 T026: with attachment edits", func() {
+						BeforeEach(func() {
+							if networkEnv != builder.NetworkEnvVDS {
+								Skip("only VDS attachment edits are validated")
+							}
+							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+								p.EditAttachments = true
+							})
+						})
+
+						It("Spec 020 T026: edits a powered-off adapter in place, keeping its key and MAC", func() {
+							vcVM := createVM(vmopv1.VirtualMachinePowerStateOff)
+
+							cards := func() []*vimtypes.VirtualEthernetCard {
+								GinkgoHelper()
+								devList, err := vcVM.Device(ctx)
+								Expect(err).ToNot(HaveOccurred())
+								var out []*vimtypes.VirtualEthernetCard
+								for _, d := range devList.SelectByType(&vimtypes.VirtualEthernetCard{}) {
+									out = append(out, d.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard())
+								}
+								return out
+							}
+
+							before := cards()
+							Expect(before).To(HaveLen(1))
+							key, mac := before[0].Key, before[0].MacAddress
+
+							useNetwork(networkName1)
+							Expect(pkgerr.IsRequeueError(onePass())).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[0], 1)
+
+							Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+
+							after := cards()
+							Expect(after).To(HaveLen(1))
+							Expect(after[0].Key).To(Equal(key))
+							Expect(after[0].MacAddress).To(Equal(mac))
+
+							devList, err := vcVM.Device(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+							np.assertEthernetCard(ctx, l[0], vm.Spec.Network.Interfaces[0], 1)
+						})
+					})
+
 					It("does not retire anything on a pass that submits network device changes", func() {
 						createVM(vmopv1.VirtualMachinePowerStateOff)
 

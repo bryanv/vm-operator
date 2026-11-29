@@ -127,7 +127,7 @@ type matcher struct {
 
 	// retiringByRecord holds the adapters whose record names an interface
 	// that is not in the spec.
-	retiringByRecord map[int32]struct{}
+	retiringByRecord map[int32]string
 }
 
 func newMatcher(ctx context.Context, info *Info) *matcher {
@@ -138,7 +138,7 @@ func newMatcher(ctx context.Context, info *Info) *matcher {
 		reserved:         map[int32]struct{}{},
 		done:             make([]bool, len(info.Interfaces)),
 		numbered:         make([]bool, len(info.Interfaces)),
-		retiringByRecord: map[int32]struct{}{},
+		retiringByRecord: map[int32]string{},
 	}
 
 	for i := range info.Interfaces {
@@ -279,7 +279,7 @@ func (m *matcher) claimRecords() {
 			// The record ties the adapter to an interface that is no longer
 			// in the spec.
 			m.reserved[a.Key] = struct{}{}
-			m.retiringByRecord[a.Key] = struct{}{}
+			m.retiringByRecord[a.Key] = name
 			continue
 		}
 		if m.done[i] {
@@ -589,6 +589,7 @@ func (m *matcher) sameNameOrphanMatches(name string, a ObservedAdapter) bool {
 func (m *matcher) dispose() {
 	info := m.info
 	info.Disposition = make(map[int32]AdapterDisposition, len(info.Adapters))
+	info.RetiringInterface = map[int32]string{}
 
 	protected := map[int32]struct{}{}
 	for _, iface := range info.Interfaces {
@@ -618,7 +619,7 @@ func (m *matcher) dispose() {
 	for _, a := range info.Adapters {
 		_, isClaimed := m.claimedBy[a.Key]
 		_, isReserved := m.reserved[a.Key]
-		_, isRetiringByRecord := m.retiringByRecord[a.Key]
+		recordName, isRetiringByRecord := m.retiringByRecord[a.Key]
 
 		// A reserved adapter that is neither an ambiguous candidate nor
 		// retiring has a record naming an interface that cannot claim it.
@@ -633,8 +634,14 @@ func (m *matcher) dispose() {
 			d = AdapterDispositionClaimed
 		case isProtected || protectAll:
 			d = AdapterDispositionProtected
-		case isRetiringByRecord || m.matchesAny(a, retiringOrphans):
+		case isRetiringByRecord:
 			d = AdapterDispositionRetiring
+			info.RetiringInterface[a.Key] = recordName
+		case m.matchesAny(a, retiringOrphans):
+			d = AdapterDispositionRetiring
+			if name := m.retiringOrphanName(a, retiringOrphans); name != "" {
+				info.RetiringInterface[a.Key] = name
+			}
 		default:
 			d = AdapterDispositionUnclaimed
 		}
@@ -683,6 +690,45 @@ func (m *matcher) matchesAny(a ObservedAdapter, objs []ctrlclient.Object) bool {
 		}
 	}
 	return false
+}
+
+// retiringOrphanName returns the interface name of the retiring orphans that
+// match adapter a when they all name the same interface. It returns an empty
+// string when none names one or they name different interfaces, e.g. two
+// legacy resources on the same port group that both match by backing alone,
+// so a retiring adapter is never attributed to the wrong interface.
+func (m *matcher) retiringOrphanName(a ObservedAdapter, objs []ctrlclient.Object) string {
+	if a.device == nil {
+		return ""
+	}
+	devices := object.VirtualDeviceList{a.device}
+	var name string
+	for _, obj := range objs {
+		if providerObjectMatch(obj, devices, "") != 0 {
+			continue
+		}
+		n := orphanInterfaceName(obj)
+		switch {
+		case n == "":
+			return ""
+		case name == "":
+			name = n
+		case name != n:
+			return ""
+		}
+	}
+	return name
+}
+
+// orphanInterfaceName returns the name of the interface that the orphaned
+// provider resource obj was created for, from its VMInterfaceNameLabel. It
+// returns an empty string when obj is nil or has no such label: a resource
+// name is not parsed, because some legacy names also carry the network name.
+func orphanInterfaceName(obj ctrlclient.Object) string {
+	if obj == nil {
+		return ""
+	}
+	return obj.GetLabels()[VMInterfaceNameLabel]
 }
 
 // compareAttachment reports whether an observed adapter satisfies a desired

@@ -260,6 +260,38 @@ func EthernetCardBackings(
 	return out, errors.Join(errs...)
 }
 
+// ProposedActions returns the actions BuildPlan decides for info before it
+// composes any device change: one action per desired interface, in spec
+// order, followed by one action per adapter that no desired interface owns,
+// in observed device order, each already deferred when its hardware change
+// cannot be applied on this pass. BuildPlan can still defer an Add, Edit, or
+// Replace afterward with PlanReasonDeviceChangeFailed when its card cannot
+// be built.
+//
+// It is the planner's decision without composition, so status can describe
+// the same decision without building device changes, e.g. that a change
+// waits for power-off. Like BuildPlan, it performs no I/O and never mutates
+// info. It returns nil when info is nil.
+func ProposedActions(info *Info, in PlanInput) []Action {
+	if info == nil {
+		return nil
+	}
+
+	var actions []Action
+	for _, iface := range info.Interfaces {
+		actions = append(actions, decideInterface(iface, in))
+	}
+	for _, a := range info.Adapters {
+		if action, ok := decideAdapter(info, a); ok {
+			actions = append(actions, action)
+		}
+	}
+	for i := range actions {
+		actions[i] = deferIfBlocked(actions[i], in)
+	}
+	return actions
+}
+
 // BuildPlan plans the network hardware changes for an observation. It is a
 // pure function: it performs no Kubernetes or vCenter I/O, and it never
 // mutates info or the devices info refers to.
@@ -284,20 +316,8 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 		adapters[a.Key] = a
 	}
 
-	// Decide.
-	for _, iface := range info.Interfaces {
-		p.Actions = append(p.Actions, decideInterface(iface, in))
-	}
-	for _, a := range info.Adapters {
-		if action, ok := decideAdapter(info, a); ok {
-			p.Actions = append(p.Actions, action)
-		}
-	}
-
-	// Defer.
-	for i := range p.Actions {
-		p.Actions[i] = deferIfBlocked(p.Actions[i], in)
-	}
+	// Decide and defer.
+	p.Actions = ProposedActions(info, in)
 
 	// Compose. Build the new cards first so that an action whose card cannot
 	// be built is deferred before its removal is composed. Only interface

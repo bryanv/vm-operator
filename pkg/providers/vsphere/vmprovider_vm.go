@@ -226,6 +226,11 @@ func (vs *vSphereVMProvider) createOrUpdateVirtualMachine(
 	// Mark that this is a create operation.
 	ctxop.MarkCreate(vmCtx)
 
+	// Report each desired interface before any create prerequisite, so it is
+	// visible even when creation waits for its class, image, storage, or a
+	// create slot.
+	vs.seedNetworkInterfaceStatus(vmCtx)
+
 	// Do not allow more than N create threads/goroutines.
 	//
 	// - In blocking create mode, this ensures there are reconciler threads
@@ -2792,12 +2797,30 @@ func (vs *vSphereVMProvider) vmCreateDoNetworking(
 	// networking. The update path writes the same condition through the same
 	// helper.
 	network.SetReadyCondition(vmCtx.VM, len(devices) > 0, nil, err)
+
+	// Report the provider resources just created or updated, including one
+	// whose readiness creation waits for.
+	vs.seedNetworkInterfaceStatus(vmCtx)
+
 	if err != nil {
 		return err
 	}
 
 	createArgs.NetworkDevices = devices
 	return nil
+}
+
+// seedNetworkInterfaceStatus sets status.network.interfaces of a VM that
+// does not exist in vSphere yet from a read-only network observation, when
+// network.Policy.InterfaceStatus is enabled.
+func (vs *vSphereVMProvider) seedNetworkInterfaceStatus(vmCtx pkgctx.VirtualMachineContext) {
+	if !network.PolicyFromContext(vmCtx).InterfaceStatus {
+		return
+	}
+	vmlifecycle.SeedNetworkInterfaceStatus(vmCtx.VM, network.Observe(vmCtx, network.ObserveInput{
+		Client: vs.k8sClient,
+		VM:     vmCtx.VM,
+	}))
 }
 
 func (vs *vSphereVMProvider) vmCreateGenConfigSpec(

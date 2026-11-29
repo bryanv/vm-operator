@@ -39,6 +39,12 @@ const (
 	// VirtualMachineConditionNetworkReady indicates that the network prerequisites for the VM are ready.
 	VirtualMachineConditionNetworkReady = "VirtualMachineNetworkReady"
 
+	// VirtualMachineConditionNetworkResourcesCleanedUp is present and False
+	// while network provider resources that no network interface references
+	// any longer cannot be cleaned up yet, or their cleanup failed. It is
+	// removed once nothing is left to clean up.
+	VirtualMachineConditionNetworkResourcesCleanedUp = "VirtualMachineNetworkResourcesCleanedUp"
+
 	// VirtualMachineConditionImageCacheReady indicates that the VirtualMachineImageCache for the VM is ready.
 	VirtualMachineConditionImageCacheReady = "VirtualMachineConditionImageCacheReady"
 

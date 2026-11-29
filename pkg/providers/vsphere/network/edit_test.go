@@ -6,6 +6,7 @@ package network_test
 
 import (
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -392,7 +393,6 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 			addressType  vimtypes.VirtualEthernetCardMacType
 			expectedType vimtypes.VirtualEthernetCardMacType
 			expectedMAC  string
-			clearErr     bool
 		}
 
 		DescribeTable("sets the address type and MAC address as a pair",
@@ -409,19 +409,16 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 					})
 				Expect(xmlDevice(observed)).To(Equal(before))
 
-				if tc.clearErr {
-					Expect(err).To(MatchError(network.ErrClearUnsupported))
-					Expect(err).To(MatchError(ContainSubstring("manual MAC address")))
-					expectUnchanged(4000)
-					return
-				}
-
 				Expect(err).ToNot(HaveOccurred())
 				Expect(ethCardOf(dev).AddressType).To(Equal(string(tc.expectedType)))
 				Expect(ethCardOf(dev).MacAddress).To(Equal(tc.expectedMAC))
 				got := onlySpecXML(c)
 				Expect(got).To(ContainSubstring("<addressType>" + string(tc.expectedType) + "</addressType>"))
-				Expect(got).To(ContainSubstring("<macAddress>" + tc.expectedMAC + "</macAddress>"))
+				if tc.expectedMAC == "" {
+					Expect(got).ToNot(ContainSubstring("macAddress"))
+				} else {
+					Expect(got).To(ContainSubstring("<macAddress>" + tc.expectedMAC + "</macAddress>"))
+				}
 			},
 			Entry("pinned over Manual writes the pinned MAC address", macCase{
 				targetPinned: matchMACB,
@@ -457,11 +454,105 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 				expectedType: vimtypes.VirtualEthernetCardMacTypeAssigned,
 				expectedMAC:  matchMACA,
 			}),
-			Entry("managed over Manual is unsupported", macCase{
-				addressType: vimtypes.VirtualEthernetCardMacTypeManual,
-				clearErr:    true,
+			Entry("Spec 021 T026: managed over Manual resets to Assigned with no MAC address", macCase{
+				addressType:  vimtypes.VirtualEthernetCardMacTypeManual,
+				expectedType: vimtypes.VirtualEthernetCardMacTypeAssigned,
+				expectedMAC:  "",
 			}),
 		)
+
+		DescribeTable("Spec 021 T026: manual to vSphere-managed MAC on the wire",
+			func(pc populatedCard) {
+				observed := pc.new()
+				ethCardOf(observed).SubnetId = ""
+				ethCardOf(observed).AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+				before := xmlDevice(observed)
+
+				_, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
+					network.AttachmentEditInput{
+						Target:     dvpgAttachment(matchPGB, keepIntent, ""),
+						Backing:    charDVPGBacking(matchSwitch, matchPGB),
+						PowerState: vimtypes.VirtualMachinePowerStatePoweredOff,
+					})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(xmlDevice(observed)).To(Equal(before))
+
+				got := onlySpecXML(c)
+				Expect(got).To(ContainSubstring(deviceTypeElement(pc.xsiType)))
+				Expect(got).To(ContainSubstring("<addressType>assigned</addressType>"))
+				Expect(got).ToNot(ContainSubstring("macAddress"))
+				Expect(got).To(ContainSubstring("<portgroupKey>" + matchPGB + "</portgroupKey>"))
+			},
+			// VirtualVmxnet3 and VirtualE1000e.
+			populatedCards[:2],
+		)
+
+		Context("Spec 021 T026: power state", func() {
+			var observed *vimtypes.VirtualVmxnet3
+
+			BeforeEach(func() {
+				observed = dvpgCard(4000, 7, matchPGA)
+				observed.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+				observed.MacAddress = matchMACA
+			})
+
+			build := func(pinned string, ps vimtypes.VirtualMachinePowerState) (vimtypes.BaseVirtualDevice, error) {
+				return network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
+					network.AttachmentEditInput{
+						Target:     dvpgAttachment(matchPGB, keepIntent, pinned),
+						Backing:    charDVPGBacking(matchSwitch, matchPGB),
+						PowerState: ps,
+					})
+			}
+
+			It("Spec 021 T026: manual to managed succeeds powered off", func() {
+				dev, err := build("", vimtypes.VirtualMachinePowerStatePoweredOff)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(ethCardOf(dev).AddressType).To(Equal("assigned"))
+				Expect(ethCardOf(dev).MacAddress).To(BeEmpty())
+			})
+
+			It("Spec 021 T026: manual to managed powered on is a live MAC change", func() {
+				_, err := build("", vimtypes.VirtualMachinePowerStatePoweredOn)
+				Expect(err).To(MatchError(network.ErrLiveMACChange))
+				expectUnchanged(4000)
+			})
+
+			It("Spec 021 T026: a different pinned MAC address powered off sets manual and the pin", func() {
+				dev, err := build(matchMACB, vimtypes.VirtualMachinePowerStatePoweredOff)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(ethCardOf(dev).AddressType).To(Equal("manual"))
+				Expect(ethCardOf(dev).MacAddress).To(Equal(matchMACB))
+			})
+
+			It("Spec 021 T026: a different pinned MAC address powered on is a live MAC change", func() {
+				_, err := build(matchMACB, vimtypes.VirtualMachinePowerStatePoweredOn)
+				Expect(err).To(MatchError(network.ErrLiveMACChange))
+				expectUnchanged(4000)
+			})
+
+			It("Spec 021 T026: the same pinned MAC address powered on is not a MAC change", func() {
+				dev, err := build(strings.ToUpper(matchMACA), vimtypes.VirtualMachinePowerStatePoweredOn)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(ethCardOf(dev).AddressType).To(Equal("manual"))
+				Expect(strings.EqualFold(ethCardOf(dev).MacAddress, matchMACA)).To(BeTrue())
+			})
+
+			DescribeTable("Spec 021 T026: vSphere-managed MAC over a managed address restates it in both power states",
+				func(at vimtypes.VirtualEthernetCardMacType, ps vimtypes.VirtualMachinePowerState) {
+					observed.AddressType = string(at)
+					dev, err := build("", ps)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(ethCardOf(dev).AddressType).To(Equal(string(at)))
+					Expect(ethCardOf(dev).MacAddress).To(Equal(matchMACA))
+					Expect(onlySpecXML(c)).To(ContainSubstring("<macAddress>" + matchMACA + "</macAddress>"))
+				},
+				Entry("Generated, off", vimtypes.VirtualEthernetCardMacTypeGenerated, vimtypes.VirtualMachinePowerStatePoweredOff),
+				Entry("Generated, on", vimtypes.VirtualEthernetCardMacTypeGenerated, vimtypes.VirtualMachinePowerStatePoweredOn),
+				Entry("Assigned, off", vimtypes.VirtualEthernetCardMacTypeAssigned, vimtypes.VirtualMachinePowerStatePoweredOff),
+				Entry("Assigned, on", vimtypes.VirtualEthernetCardMacTypeAssigned, vimtypes.VirtualMachinePowerStatePoweredOn),
+			)
+		})
 	})
 
 	Context("external ID", func() {
@@ -496,18 +587,25 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 		})
 
 		DescribeTable("refuses to clear the external ID",
-			func(hasExternalID bool, intent network.FieldIntent) {
-				if !hasExternalID {
-					observed.ExternalId = ""
-				}
+			func(intent network.FieldIntent) {
 				_, err := build(intent)
 				Expect(err).To(MatchError(network.ErrClearUnsupported))
 				Expect(err).To(MatchError(ContainSubstring("external ID must be cleared")))
 				expectUnchanged(4000)
 			},
-			Entry("Clear", true, network.FieldIntent{Op: network.IntentClear}),
-			Entry("Set to an empty value", true, setIntent("")),
-			Entry("Clear of an absent external ID", false, network.FieldIntent{Op: network.IntentClear}),
+			Entry("Clear", network.FieldIntent{Op: network.IntentClear}),
+			Entry("Set to an empty value", setIntent("")),
+		)
+
+		DescribeTable("Spec 021 T026: keeps an absent external ID for a clear",
+			func(intent network.FieldIntent) {
+				observed.ExternalId = ""
+				dev, err := build(intent)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(ethCardOf(dev).ExternalId).To(BeEmpty())
+			},
+			Entry("Spec 021 T026: Clear", network.FieldIntent{Op: network.IntentClear}),
+			Entry("Spec 021 T026: Set to an empty value", setIntent("")),
 		)
 
 		It("fails with an unknown external ID", func() {
@@ -792,5 +890,47 @@ var _ = Describe("BuildDisconnect", Label(testlabels.API), func() {
 		Expect(c.Remove(adapter)).To(Succeed())
 		_, err = network.BuildDisconnect(c, adapter)
 		Expect(err).To(MatchError(ContainSubstring("being removed")))
+	})
+})
+
+var _ = Describe("ValidateAttachmentEdit", Label(testlabels.API), func() {
+	off := vimtypes.VirtualMachinePowerStatePoweredOff
+	on := vimtypes.VirtualMachinePowerStatePoweredOn
+
+	It("Spec 021 T026: needs no backing and copies nothing", func() {
+		observed := dvpgCard(4000, 7, matchPGA)
+		before := xmlDevice(observed)
+		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(observed),
+			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
+		Expect(xmlDevice(observed)).To(Equal(before))
+	})
+
+	It("Spec 021 T026: returns the live MAC change error", func() {
+		observed := dvpgCard(4000, 7, matchPGA)
+		observed.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+		a := network.NewObservedAdapterForTest(observed)
+		Expect(network.ValidateAttachmentEdit(a, dvpgAttachment(matchPGB, keepIntent, ""), on)).
+			To(MatchError(network.ErrLiveMACChange))
+		Expect(network.ValidateAttachmentEdit(a, dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
+	})
+
+	It("Spec 021 T026: returns the clear errors", func() {
+		observed := dvpgCard(4000, 7, matchPGA)
+		observed.ExternalId = matchExtA
+		a := network.NewObservedAdapterForTest(observed)
+		Expect(network.ValidateAttachmentEdit(a,
+			dvpgAttachment(matchPGB, network.FieldIntent{Op: network.IntentClear}, ""), off)).
+			To(MatchError(network.ErrClearUnsupported))
+
+		observed.SubnetId = "subnet-a"
+		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(observed),
+			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(MatchError(network.ErrClearUnsupported))
+	})
+
+	It("Spec 021 T026: fails without an observed device or a target", func() {
+		Expect(network.ValidateAttachmentEdit(network.ObservedAdapter{Key: 4000},
+			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(MatchError(ContainSubstring("observed device is not available")))
+		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(dvpgCard(4000, 7, matchPGA)),
+			nil, off)).To(MatchError(ContainSubstring("no target attachment")))
 	})
 })

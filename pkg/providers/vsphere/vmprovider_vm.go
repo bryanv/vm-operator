@@ -1073,7 +1073,7 @@ func (vs *vSphereVMProvider) updateVirtualMachine(
 	//     observation of the VM's network interfaces. An incomplete
 	//     observation does not change control flow.
 	//
-	vmCtx.Context = vs.observeNetwork(vmCtx)
+	vmCtx.Context = vs.observeNetwork(vmCtx, vcVM)
 
 	//
 	// 5. Reconcile status
@@ -1526,14 +1526,52 @@ func (vs *vSphereVMProvider) getVolumeInfo(
 	), nil
 }
 
+// networkEligibility resolves the live network-change Eligibility of the VM
+// from the configuration option of its cluster for its hardware version and
+// guest ID. A failure yields an Eligibility whose every verdict is
+// unsupported, so the affected changes wait for power-off rather than fail
+// the pass.
+func (vs *vSphereVMProvider) networkEligibility(
+	vmCtx pkgctx.VirtualMachineContext,
+	vcVM *object.VirtualMachine) network.Eligibility {
+
+	ctx := pkgctx.WithVCOpID(vmCtx, vmCtx.VM, "queryNetworkEligibility")
+
+	config := vmCtx.MoVM.Config
+	if config == nil || vmCtx.MoVM.ResourcePool == nil {
+		return network.UnknownEligibility(
+			errors.New("the VM's config or resource pool is not known"))
+	}
+
+	clusterMoRef, err := vcenter.GetResourcePoolOwnerMoRef(
+		ctx, vcVM.Client(), vmCtx.MoVM.ResourcePool.Value)
+	if err != nil {
+		return network.UnknownEligibility(err)
+	}
+
+	option, err := QueryConfigOptionEx(
+		ctx, vcVM.Client(), clusterMoRef.Value, config.Version, config.GuestId)
+	if err != nil {
+		return network.UnknownEligibility(err)
+	}
+	return network.NewEligibility(option, config.GuestId)
+}
+
 // observeNetwork allocates the per-pass network reconcile state, stores a
 // read-only network observation in it, and returns a context that carries
 // it. The observation is not consumed yet.
 func (vs *vSphereVMProvider) observeNetwork(
-	vmCtx pkgctx.VirtualMachineContext) context.Context {
+	vmCtx pkgctx.VirtualMachineContext,
+	vcVM *object.VirtualMachine) context.Context {
 
 	st := &network.ReconcileState{Policy: network.PolicyFromContext(vmCtx)}
 	vmCtx.Context = network.WithContext(vmCtx.Context, st)
+
+	// Status and the planner both read the same, lazily resolved
+	// Eligibility, so they agree about which changes apply live.
+	st.SetEligibilityResolver(func() network.Eligibility {
+		return vs.networkEligibility(vmCtx, vcVM)
+	})
 
 	st.Observed = network.Observe(vmCtx, network.ObserveInput{
 		Client: vs.k8sClient,

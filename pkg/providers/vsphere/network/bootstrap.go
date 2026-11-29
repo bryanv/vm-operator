@@ -542,34 +542,94 @@ func BuildBootstraps(
 	bootstraps := make([]Bootstrap, 0, len(devices))
 
 	for i, dev := range devices {
-		interfaceSpec := interfaces[i]
-
-		if pkgnil.IsNil(dev.InterfaceObj) {
-			// Named network (testing-only) has no CR to derive from.
-			bootstraps = append(bootstraps, InterfaceBootstrap(
-				ctx,
-				vm,
-				Bootstrap{MacAddress: dev.MacAddress},
-				interfaceSpec),
-			)
-			continue
+		bootstrap, err := deviceBootstrap(ctx, vm, dev, interfaces[i])
+		if err != nil {
+			return nil, err
 		}
-
-		var bootstrap Bootstrap
-
-		switch ifaceCR := dev.InterfaceObj.(type) {
-		case *netopv1alpha1.NetworkInterface:
-			bootstrap = NetOPInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress)
-		case *ncpv1alpha1.VirtualNetworkInterface:
-			bootstrap = NCPInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress)
-		case *vpcv1alpha1.SubnetPort:
-			bootstrap = VPCInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress)
-		default:
-			return nil, fmt.Errorf("unsupported network interface CR type: %T", dev.InterfaceObj)
-		}
-
 		bootstraps = append(bootstraps, bootstrap)
 	}
 
+	return bootstraps, nil
+}
+
+// deviceBootstrap computes the Bootstrap of one network interface from its
+// Device and its spec.
+func deviceBootstrap(
+	ctx context.Context,
+	vm *vmopv1.VirtualMachine,
+	dev Device,
+	interfaceSpec vmopv1.VirtualMachineNetworkInterfaceSpec) (Bootstrap, error) {
+
+	if pkgnil.IsNil(dev.InterfaceObj) {
+		// Named network (testing-only) has no CR to derive from.
+		return InterfaceBootstrap(
+			ctx,
+			vm,
+			Bootstrap{MacAddress: dev.MacAddress},
+			interfaceSpec), nil
+	}
+
+	switch ifaceCR := dev.InterfaceObj.(type) {
+	case *netopv1alpha1.NetworkInterface:
+		return NetOPInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress), nil
+	case *ncpv1alpha1.VirtualNetworkInterface:
+		return NCPInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress), nil
+	case *vpcv1alpha1.SubnetPort:
+		return VPCInterfaceBootstrap(ctx, vm, ifaceCR, interfaceSpec, dev.MacAddress), nil
+	}
+	return Bootstrap{}, fmt.Errorf("unsupported network interface CR type: %T", dev.InterfaceObj)
+}
+
+// SettledBootstrapsFromInfo returns, in spec order, the Bootstrap of each
+// desired interface in info whose network configuration is settled: its
+// provider resource is Ready, it claims an observed adapter that has a MAC
+// address, and plan keeps that adapter as it is (ActionNoOp). An interface
+// that is pending, waits for an Add, Edit, or Replace, or is being replaced
+// is omitted rather than described by its previous attachment.
+//
+// It lets status.network.config describe the independent interfaces while
+// others are not ready, without running bootstrap. Unlike
+// BootstrapsFromInfo, it never fails because an interface is not ready. It
+// returns nil when info or plan is nil, or the network is disabled.
+func SettledBootstrapsFromInfo(
+	ctx context.Context,
+	vm *vmopv1.VirtualMachine,
+	info *Info,
+	plan *Plan) ([]Bootstrap, error) {
+
+	if info == nil || plan == nil || !info.Enabled {
+		return nil, nil
+	}
+
+	adapters := make(map[int32]ObservedAdapter, len(info.Adapters))
+	for _, a := range info.Adapters {
+		adapters[a.Key] = a
+	}
+
+	var bootstraps []Bootstrap
+	for _, iface := range info.Interfaces {
+		name := iface.Spec.Name
+		if iface.Provider.Phase != ResolutionReady || !IsClaim(iface.Match.Kind) {
+			continue
+		}
+		if action, ok := plan.InterfaceAction(name); !ok || action.Kind != ActionNoOp {
+			continue
+		}
+		a, ok := adapters[iface.Match.AdapterKey]
+		if !ok || a.MAC == "" {
+			continue
+		}
+		b, err := deviceBootstrap(ctx, vm, Device{
+			ProviderType:  iface.Provider.Ref.Type,
+			InterfaceObj:  iface.Provider.obj,
+			MacAddress:    a.MAC,
+			InterfaceName: name,
+			EthCardKey:    a.Key,
+		}, iface.Spec)
+		if err != nil {
+			return nil, err
+		}
+		bootstraps = append(bootstraps, b)
+	}
 	return bootstraps, nil
 }

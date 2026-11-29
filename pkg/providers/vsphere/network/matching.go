@@ -5,6 +5,7 @@
 package network
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -75,13 +76,15 @@ var adapterRecordInterface = func(_ ObservedAdapter, _ types.UID) (string, bool)
 //     first, in spec order.
 //  4. Remaining unnumbered interfaces are then visited in spec order, as the
 //     legacy device reconciliation does: an interface with several identity
-//     candidates claims the first unclaimed one in device order, and an
+//     candidates claims the first unclaimed one in unit-number order, and an
 //     interface with none claims the first unclaimed adapter that a VM-owned,
 //     unreferenced provider resource for the same interface name matches
-//     (an orphan).
+//     (an orphan), also in unit-number order.
 //  5. Positional. The remaining unnumbered interfaces, in spec order and
 //     including the Pending, Failed, and Unknown ones, are zipped with the
-//     remaining adapters in observed device order.
+//     remaining adapters in unit-number order. Adapters without a unit
+//     number sort last, and ties break by device key. The observed device
+//     order is not used because it is not stable for an unchanged VM.
 //
 // The positional zip runs regardless of MutableNetworks and of the network
 // hot plug capability. Because it resolves every legacy ambiguity, Ambiguous
@@ -194,11 +197,34 @@ func (m *matcher) available(a ObservedAdapter) bool {
 	return !ok
 }
 
+// inUnitOrder returns a copy of the adapters sorted by unit number, with
+// adapters that have no unit number last and ties broken by key. The observed
+// device order is not stable for an unchanged VM, so the passes that pick
+// among interchangeable adapters use this order instead.
+func inUnitOrder(adapters []ObservedAdapter) []ObservedAdapter {
+	out := slices.Clone(adapters)
+	slices.SortStableFunc(out, func(a, b ObservedAdapter) int {
+		switch {
+		case a.UnitNumber != nil && b.UnitNumber != nil:
+			if c := cmp.Compare(*a.UnitNumber, *b.UnitNumber); c != 0 {
+				return c
+			}
+		case a.UnitNumber != nil:
+			return -1
+		case b.UnitNumber != nil:
+			return 1
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	return out
+}
+
 // availableAdapters returns the adapters no pass has claimed or reserved, in
-// observed device order.
+// unit-number order. Only the passes that choose among interchangeable
+// adapters call it.
 func (m *matcher) availableAdapters() []ObservedAdapter {
 	var out []ObservedAdapter
-	for _, a := range m.info.Adapters {
+	for _, a := range inUnitOrder(m.info.Adapters) {
 		if m.available(a) {
 			out = append(out, a)
 		}
@@ -305,7 +331,7 @@ func (m *matcher) identityCandidates(i int) []ObservedAdapter {
 			return nil
 		}
 		var out []ObservedAdapter
-		for _, a := range m.info.Adapters {
+		for _, a := range inUnitOrder(m.info.Adapters) {
 			if !m.available(a) {
 				continue
 			}
@@ -323,7 +349,7 @@ func (m *matcher) identityCandidates(i int) []ObservedAdapter {
 	}
 
 	var out []ObservedAdapter
-	for _, a := range m.info.Adapters {
+	for _, a := range inUnitOrder(m.info.Adapters) {
 		if !m.available(a) || a.device == nil {
 			continue
 		}

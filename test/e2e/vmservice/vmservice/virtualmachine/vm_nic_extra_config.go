@@ -1072,6 +1072,10 @@ func VMNICExtraConfigSpec(ctx context.Context, inputGetter func() VMNICExtraConf
 					}
 					iface := *vm.Spec.Network.Interfaces[0].DeepCopy()
 					iface.Name = "eth1"
+					// Do not duplicate the first interface's MAC address or
+					// its backfilled unit number.
+					iface.MACAddr = ""
+					iface.UnitNumber = nil
 					iface.VMXNet3 = &vmopv1.VirtualMachineNetworkInterfaceVMXNet3Spec{
 						CoalescingScheme: &schemeStatic,
 						CoalescingParams: &params32,

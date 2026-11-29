@@ -754,8 +754,12 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 						if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) != 1 {
 							return fmt.Errorf("expected one network interface, got %v", vm.Spec.Network)
 						}
-						iface := vm.Spec.Network.Interfaces[0]
+						iface := *vm.Spec.Network.Interfaces[0].DeepCopy()
 						iface.Name = "eth1"
+						// Do not duplicate the first interface's MAC address
+						// or its backfilled unit number.
+						iface.MACAddr = ""
+						iface.UnitNumber = nil
 						vm.Spec.Network.Interfaces = append(vm.Spec.Network.Interfaces, iface)
 						return nil
 					}, ctrlclient.MergeFromWithOptimisticLock{})

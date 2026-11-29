@@ -7,6 +7,7 @@ package network
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,7 +54,46 @@ type ReconcileState struct {
 	// resources that no desired interface references on this pass, from
 	// RetireProviderResources. It is nil when retirement did not run.
 	Retirement []RetireResult
+
+	// resolveEligibility resolves the live-change Eligibility of the VM. It
+	// is nil when the state was allocated without one, e.g. when the session
+	// is driven directly, in which case every live change is unsupported.
+	resolveEligibility func() Eligibility
+
+	// eligibility is the resolved Eligibility, once resolution succeeded.
+	eligibility *Eligibility
 }
+
+// SetEligibilityResolver sets the function that resolves the VM's
+// live-change Eligibility, e.g. by querying its configuration option. It is
+// called lazily, only when a pass plans a change that could be applied while
+// the VM is powered on, so a steady-state pass performs no extra I/O.
+func (s *ReconcileState) SetEligibilityResolver(fn func() Eligibility) {
+	s.resolveEligibility = fn
+	s.eligibility = nil
+}
+
+// Eligibility returns the VM's live-change Eligibility for this pass. A
+// successful resolution is reused by later callers in the same pass, such as
+// status and the planner, so both see the same verdicts. A failed resolution
+// is not reused, so a later caller tries again.
+func (s *ReconcileState) Eligibility() Eligibility {
+	if s == nil || s.resolveEligibility == nil {
+		return UnknownEligibility(errNoEligibilityResolver)
+	}
+	if s.eligibility != nil {
+		return *s.eligibility
+	}
+	e := s.resolveEligibility()
+	if e.err == nil {
+		s.eligibility = &e
+	}
+	return e
+}
+
+// errNoEligibilityResolver is the error of the Eligibility of a pass whose
+// state has no resolver.
+var errNoEligibilityResolver = errors.New("no configuration option resolver for this pass")
 
 // PendingRequeueAfter is the bounded retry interval for a network wait that
 // has no dependable wake-up, such as a provider resource that is not ready

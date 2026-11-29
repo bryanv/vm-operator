@@ -14,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 	"github.com/vmware/govmomi/vim25/xml"
 	"k8s.io/apimachinery/pkg/types"
@@ -1290,4 +1291,366 @@ var _ = Describe("BuildPlan parity with ReconcileNetworkInterfaces", Label(testl
 			expectedOps: []string{"remove:4000", "remove:4001"},
 		}),
 	)
+})
+
+var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
+
+	var (
+		ctx   context.Context
+		calls int
+	)
+
+	BeforeEach(func() {
+		ctx = matchContext(true)
+		calls = 0
+	})
+
+	// liveInput returns the input of a powered-on VM with live changes on.
+	liveInput := func(e network.Eligibility, names ...string) network.PlanInput {
+		in := poweredOffInput(names...)
+		in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+		in.DesiredPowerState = vmopv1.VirtualMachinePowerStateOn
+		in.Policy.LiveChanges = true
+		in.ProviderType = pkgcfg.NetworkProviderTypeVDS
+		in.Eligibility = func() network.Eligibility {
+			calls++
+			return e
+		}
+		return in
+	}
+
+	photon := func() network.Eligibility {
+		return network.NewEligibility(eligOption(), eligPhoton)
+	}
+
+	addInfo := func() *network.Info {
+		return matchInfo([]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))})
+	}
+
+	// removeInfo has eth0 matched to 4000 and an unclaimed adapter 4001.
+	removeInfo := func(extra vimtypes.BaseVirtualDevice) *network.Info {
+		return matchInfo(
+			[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+			dvpgCard(4000, 7, matchPGA), extra)
+	}
+
+	Context("Add", func() {
+		It("Spec 021 T031: keeps an eligible Add and composes its device change", func() {
+			in := liveInput(photon(), "eth0")
+			p := matchAndPlan(ctx, addInfo(), in)
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			specs := p.DeviceChanges().Specs()
+			Expect(specs).To(HaveLen(1))
+			spec := specs[0].GetVirtualDeviceConfigSpec()
+			Expect(spec.Operation).To(Equal(vimtypes.VirtualDeviceConfigSpecOperationAdd))
+			card, ok := spec.Device.(*vimtypes.VirtualVmxnet3)
+			Expect(ok).To(BeTrue())
+			Expect(card.Backing).To(BeIdenticalTo(in.CardBackings["eth0"]))
+			Expect(calls).To(Equal(1))
+		})
+
+		It("Spec 021 T031: ProposedActions keeps an eligible Add", func() {
+			info := addInfo()
+			network.MatchInterfaces(ctx, info)
+			actions := network.ProposedActions(info, liveInput(photon(), "eth0"))
+			Expect(actions).To(HaveLen(1))
+			Expect(actions[0].Kind).To(Equal(network.ActionAdd))
+		})
+
+		It("Spec 021 T031: defers an Add on a guest without PCI hot plug", func() {
+			p := matchAndPlan(ctx, addInfo(),
+				liveInput(network.NewEligibility(eligOption(), eligWinNT), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionAdd))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring(
+				"requires the VM to be powered off because guest ID winNTGuest does not support PCI hot plug"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("Spec 021 T031: defers an Add of a card that is not plugAndPlay", func() {
+			opt := eligOption()
+			opt.HardwareOptions.VirtualDeviceOption[1] = eligDevice("VirtualVmxnet3", false, true)
+			p := matchAndPlan(ctx, addInfo(),
+				liveInput(network.NewEligibility(opt, eligPhoton), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualVmxnet3 devices cannot be hot-added"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("Spec 021 T031: defers an Add when the resolution failed", func() {
+			p := matchAndPlan(ctx, addInfo(),
+				liveInput(network.UnknownEligibility(errors.New("boom")), "eth0"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Message).To(ContainSubstring("boom"))
+		})
+
+		It("Spec 021 T031: defers an Add with a nil Eligibility", func() {
+			in := liveInput(photon(), "eth0")
+			in.Eligibility = nil
+			p := matchAndPlan(ctx, addInfo(), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+		})
+	})
+
+	Context("Remove", func() {
+		It("Spec 021 T031: keeps a Remove of a hot-removable card", func() {
+			p := matchAndPlan(ctx, removeInfo(dvpgCard(4001, 8, matchPGB)), liveInput(photon(), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Remove"}))
+			Expect(specOps(p)).To(Equal([]string{"remove:4001"}))
+			Expect(calls).To(Equal(1))
+		})
+
+		It("Spec 021 T031: defers a Remove of a card that is not hot-removable", func() {
+			info := removeInfo(e1000eCard(4001, matchPGB, "", "", ""))
+			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Deferred"}))
+			Expect(p.Actions[1].Proposed).To(Equal(network.ActionRemove))
+			Expect(p.Actions[1].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[1].Message).To(ContainSubstring("VirtualE1000e devices cannot be hot-removed"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("Spec 021 T031: defers a Remove on a guest without PCI hot plug", func() {
+			p := matchAndPlan(ctx, removeInfo(dvpgCard(4001, 8, matchPGB)),
+				liveInput(network.NewEligibility(eligOption(), eligWinNT), "eth0"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Deferred"}))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+	})
+
+	Context("provider and SR-IOV gate", func() {
+		const vdsOnly = "live network changes are supported only with vSphere Distributed Switch networking"
+
+		DescribeTable("Spec 021 T031: defers a live Add unless the provider is VDS or Named",
+			func(pt pkgcfg.NetworkProviderType, live bool) {
+				in := liveInput(photon(), "eth0")
+				in.ProviderType = pt
+				p := matchAndPlan(ctx, addInfo(), in)
+				if live {
+					Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+					Expect(calls).To(Equal(1))
+					return
+				}
+				Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+				Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+				Expect(p.Actions[0].Message).To(ContainSubstring(
+					"requires the VM to be powered off because " + vdsOnly))
+				Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+				Expect(calls).To(BeZero())
+			},
+			Entry("VDS", pkgcfg.NetworkProviderTypeVDS, true),
+			Entry("Named", pkgcfg.NetworkProviderTypeNamed, true),
+			Entry("NSXT", pkgcfg.NetworkProviderTypeNSXT, false),
+			Entry("VPC", pkgcfg.NetworkProviderTypeVPC, false),
+			Entry("unset", pkgcfg.NetworkProviderType(""), false),
+		)
+
+		It("Spec 021 T031: defers a live Remove with an NSXT provider without calling Eligibility", func() {
+			in := liveInput(photon(), "eth0")
+			in.ProviderType = pkgcfg.NetworkProviderTypeNSXT
+			p := matchAndPlan(ctx, removeInfo(dvpgCard(4001, 8, matchPGB)), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Deferred"}))
+			Expect(p.Actions[1].Message).To(ContainSubstring(vdsOnly))
+			Expect(calls).To(BeZero())
+		})
+
+		It("Spec 021 T031: defers a live Add when an interface uses another provider", func() {
+			other := readyIface("eth1", dvpgTarget(matchPGB))
+			other.Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+			info := matchInfo([]network.InterfaceState{
+				readyIface("eth0", dvpgTarget(matchPGA)), other,
+			})
+			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0", "eth1"))
+
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
+			Expect(p.Actions[0].Message).To(ContainSubstring(
+				"only when every interface uses vSphere Distributed Switch networking"))
+			Expect(calls).To(BeZero())
+		})
+
+		It("Spec 021 T031: defers a live Remove of an SR-IOV adapter even when eligible", func() {
+			sriov := &vimtypes.VirtualSriovEthernetCard{}
+			sriov.Key = 4001
+			sriov.UnitNumber = ptr.To[int32](8)
+			sriov.Backing = charDVPGBacking(matchSwitch, matchPGB)
+			p := matchAndPlan(ctx, removeInfo(sriov), liveInput(photon(), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Deferred"}))
+			Expect(p.Actions[1].Proposed).To(Equal(network.ActionRemove))
+			Expect(p.Actions[1].Message).To(ContainSubstring("SR-IOV adapters cannot be removed live"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+			Expect(calls).To(BeZero())
+		})
+	})
+
+	Context("power state", func() {
+		DescribeTable("Spec 021 T031: defers every change when power-off or suspend is requested",
+			func(desired vmopv1.VirtualMachinePowerState) {
+				in := liveInput(photon(), "eth0")
+				in.DesiredPowerState = desired
+				p := matchAndPlan(ctx, addInfo(), in)
+
+				Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+				Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+				Expect(p.Actions[0].Message).To(ContainSubstring(string(desired)))
+				Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+				Expect(calls).To(BeZero())
+			},
+			Entry("PoweredOff", vmopv1.VirtualMachinePowerStateOff),
+			Entry("Suspended", vmopv1.VirtualMachinePowerStateSuspended),
+		)
+
+		It("Spec 021 T031: treats an empty desired power state as PoweredOn", func() {
+			in := liveInput(photon(), "eth0")
+			in.DesiredPowerState = ""
+			p := matchAndPlan(ctx, addInfo(), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+		})
+
+		It("Spec 021 T031: defers every change of a suspended VM", func() {
+			in := liveInput(photon(), "eth0")
+			in.PowerState = vimtypes.VirtualMachinePowerStateSuspended
+			p := matchAndPlan(ctx, addInfo(), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(calls).To(BeZero())
+		})
+	})
+
+	Context("Edit and Replace", func() {
+		It("Spec 021 T031: defers a Replace while running even when eligible", func() {
+			info := matchInfo([]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGB))},
+				dvpgCard(4000, 7, matchPGA))
+			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0"))
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+			Expect(calls).To(BeZero())
+		})
+
+		It("Spec 021 T031: defers an Edit while running even when eligible", func() {
+			observed := e1000eCard(4000, matchPGA, "", "00:50:56:00:00:99", "subnet-old")
+			observed.UnitNumber = ptr.To[int32](7)
+			target := &network.Attachment{
+				Backing:    network.BackingID{Kind: network.BackingKindDVPortgroup, ID: matchPGB},
+				ExternalID: network.FieldIntent{Op: network.IntentSet, Value: matchExtB},
+				MAC:        network.MACPolicy{Pinned: matchMACB},
+			}
+			info := matchInfo([]network.InterfaceState{readyIface("eth0", target)}, observed)
+			network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
+				orphanNetOP("vm-net-a-eth0", "eth0", matchPGA),
+			})
+			in := liveInput(photon(), "eth0")
+			in.MutableNetworks = true
+			p := matchAndPlan(ctx, info, in)
+
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionEdit))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+	})
+
+	Context("Eligibility calls", func() {
+		It("Spec 021 T031: is not called in steady state", func() {
+			info := matchInfo(
+				[]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGA))},
+				dvpgCard(4000, 7, matchPGA))
+			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp"}))
+			Expect(calls).To(BeZero())
+		})
+
+		It("Spec 021 T031: is not called without LiveChanges", func() {
+			in := liveInput(photon(), "eth0")
+			in.Policy.LiveChanges = false
+			p := matchAndPlan(ctx, addInfo(), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(calls).To(BeZero())
+		})
+
+		It("Spec 021 T031: is called once for several candidates", func() {
+			info := matchInfo([]network.InterfaceState{
+				readyIface("eth0", dvpgTarget(matchPGA)),
+				numbered(readyIface("eth1", dvpgTarget(matchPGB)), 10),
+				numbered(readyIface("eth2", dvpgTarget(matchPGC)), 11),
+			},
+				dvpgCard(4000, 7, matchPGA),
+				dvpgCard(4002, 9, "dvportgroup-extra"))
+			network.MatchInterfaces(ctx, info)
+			in := liveInput(photon(), "eth0", "eth1", "eth2")
+
+			_ = network.ProposedActions(info, in)
+			Expect(calls).To(Equal(1))
+
+			calls = 0
+			p := network.BuildPlan(info, in)
+			Expect(calls).To(Equal(1))
+			Expect(actionKinds(p)).To(Equal([]string{
+				"eth0=NoOp", "eth1=Add", "eth2=Add", "adapter-4002=Remove",
+			}))
+		})
+	})
+})
+
+var _ = Describe("NewPlanInput", Label(testlabels.API), func() {
+
+	moVM := func(ps vimtypes.VirtualMachinePowerState) mo.VirtualMachine {
+		return mo.VirtualMachine{Runtime: vimtypes.VirtualMachineRuntimeInfo{PowerState: ps}}
+	}
+
+	It("Spec 021 T031: takes the policy of the context without a state", func() {
+		ctx := pkgcfg.UpdateContext(pkgcfg.NewContextWithDefaultConfig(), func(c *pkgcfg.Config) {
+			c.Features.MutableNetworks = true
+			c.Features.VMNetworkUnitNumbers = true
+			c.NetworkProviderType = pkgcfg.NetworkProviderTypeNSXT
+		})
+		ctx = network.WithPolicyOverride(ctx, func(p *network.Policy) { p.LiveChanges = true })
+		vm := &vmopv1.VirtualMachine{}
+		vm.Spec.PowerState = vmopv1.VirtualMachinePowerStateOff
+
+		in := network.NewPlanInput(ctx, nil, vm, moVM(vimtypes.VirtualMachinePowerStatePoweredOn))
+
+		Expect(in.Policy.LiveChanges).To(BeTrue())
+		Expect(in.PowerState).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+		Expect(in.DesiredPowerState).To(Equal(vmopv1.VirtualMachinePowerStateOff))
+		Expect(in.ApplyChanges).To(BeTrue())
+		Expect(in.MutableNetworks).To(BeTrue())
+		Expect(in.UnitNumbers).To(BeTrue())
+		Expect(in.ProviderType).To(Equal(pkgcfg.NetworkProviderTypeNSXT))
+		Expect(in.CardBackings).To(BeNil())
+		Expect(in.Eligibility).To(BeNil())
+	})
+
+	It("Spec 021 T031: takes the policy and eligibility of the state", func() {
+		ctx := pkgcfg.NewContextWithDefaultConfig()
+		st := &network.ReconcileState{Policy: network.Policy{LiveChanges: true, EditAttachments: true}}
+		calls := 0
+		st.SetEligibilityResolver(func() network.Eligibility {
+			calls++
+			return network.NewEligibility(eligOption(), eligPhoton)
+		})
+
+		in := network.NewPlanInput(ctx, st, &vmopv1.VirtualMachine{},
+			moVM(vimtypes.VirtualMachinePowerStatePoweredOff))
+
+		Expect(in.Policy).To(Equal(st.Policy))
+		Expect(in.MutableNetworks).To(BeFalse())
+		Expect(in.UnitNumbers).To(BeFalse())
+		Expect(in.Eligibility).ToNot(BeNil())
+		Expect(calls).To(BeZero())
+		Expect(in.Eligibility().HotAdd("VirtualVmxnet3").Supported).To(BeTrue())
+		Expect(calls).To(Equal(1))
+	})
 })

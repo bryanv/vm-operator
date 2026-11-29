@@ -83,6 +83,28 @@ var _ = Describe("TCP probe", func() {
 		Expect(res).To(Equal(Success))
 	})
 
+	It("Spec 021 T029: TCP probe has no target without a primary IP and recovers when it returns", func() {
+		vm.Spec.ReadinessProbe = getVirtualMachineReadinessTCPProbe("", testPort)
+		probeCtx := &context.ProbeContext{
+			Context: pkgcfg.NewContext(),
+			VM:      vm,
+			Logger:  ctrl.Log.WithName("Probe").WithValues("name", vm.NamespacedName()),
+		}
+
+		By("the primary IPs are withdrawn", func() {
+			res, err := testTCPProbe.Probe(probeCtx)
+			Expect(err).To(MatchError(ContainSubstring("doesn't have an IP assigned")))
+			Expect(res).To(Equal(Failure))
+		})
+
+		By("the primary IP is published again", func() {
+			vm.Status.Network.PrimaryIP4 = testHost
+			res, err := testTCPProbe.Probe(probeCtx)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(res).To(Equal(Success))
+		})
+	})
+
 	It("TCP probe fails", func() {
 		vm.Spec.ReadinessProbe = getVirtualMachineReadinessTCPProbe(testHost, 10001)
 		probeCtx := &context.ProbeContext{

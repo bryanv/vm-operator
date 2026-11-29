@@ -12,11 +12,16 @@ import (
 
 	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+
+	vpcv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	vmopv1common "github.com/vmware-tanzu/vm-operator/api/v1alpha6/common"
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
+	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/upgrade/virtualmachine/backfill"
 	pkgrecord "github.com/vmware-tanzu/vm-operator/pkg/record"
 	"github.com/vmware-tanzu/vm-operator/pkg/util/ptr"
@@ -777,7 +782,7 @@ var _ = Describe("NICUnitNumbersFromMoVM", func() {
 
 	// ifaceWith builds a spec interface with the given name, MAC address,
 	// and unit number, and no Network reference: under the Named provider,
-	// findMatchingEthCardNamed returns -1 for such interfaces, so they fall
+	// the shared matcher has no identity for such interfaces, so they fall
 	// through to the positional zip (unless numbered, which the zip skips).
 	ifaceWith := func(name, mac string, unit *int32) vmopv1.VirtualMachineNetworkInterfaceSpec {
 		return vmopv1.VirtualMachineNetworkInterfaceSpec{
@@ -913,7 +918,7 @@ var _ = Describe("NICUnitNumbersFromMoVM", func() {
 			Expect(rec.Events).To(BeEmpty())
 		})
 
-		It("matches the MAC case-insensitively, as findMatchingEthCardNamed does", func() {
+		It("matches the MAC case-insensitively", func() {
 			vm = &vmopv1.VirtualMachine{
 				Spec: vmopv1.VirtualMachineSpec{
 					Network: &vmopv1.VirtualMachineNetworkSpec{
@@ -1376,6 +1381,144 @@ var _ = Describe("NICUnitNumbersFromMoVM", func() {
 
 			Expect(backfill.NICUnitNumbersFromMoVM(ctx, client, vm, moVM)).To(BeTrue())
 			Expect(vm.Spec.Network.Interfaces[0].UnitNumber).
+				To(Equal(ptr.To(int32(7))))
+			Expect(rec.Events).To(BeEmpty())
+		})
+	})
+
+	When("network provider resources identify the devices", func() {
+		const (
+			vmName     = "my-vm"
+			vmNS       = "my-ns"
+			subnetName = "subnet-1"
+			byoName    = "byo-port"
+			attach1    = "attach-1"
+			attach2    = "attach-2"
+			lsUUID     = "6f0e3c1c-4c9b-4f0e-9d0e-1c2b3a4d5e6f"
+		)
+
+		// vpcDev creates a VirtualVmxnet3 attached the way a VPC SubnetPort
+		// attaches a device: an opaque network backing, the port's
+		// attachment ID as the external ID, and a manual MAC address.
+		vpcDev := func(key int32, mac, attachID string, unit int32) vimtypes.BaseVirtualDevice {
+			dev := &vimtypes.VirtualVmxnet3{}
+			dev.Key = key
+			dev.MacAddress = mac
+			dev.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+			dev.ExternalId = attachID
+			dev.UnitNumber = ptr.To(unit)
+			dev.Backing = &vimtypes.VirtualEthernetCardOpaqueNetworkBackingInfo{
+				OpaqueNetworkId:   lsUUID,
+				OpaqueNetworkType: "nsx.LogicalSwitch",
+			}
+			return dev
+		}
+
+		readySubnetPort := func(name, mac, attachID string) *vpcv1alpha1.SubnetPort {
+			port := &vpcv1alpha1.SubnetPort{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: vmNS},
+			}
+			port.Status.Conditions = []vpcv1alpha1.Condition{
+				{Type: vpcv1alpha1.Ready, Status: corev1.ConditionTrue},
+			}
+			port.Status.Attachment.ID = attachID
+			port.Status.NetworkInterfaceConfig.LogicalSwitchUUID = lsUUID
+			port.Status.NetworkInterfaceConfig.MACAddress = mac
+			return port
+		}
+
+		BeforeEach(func() {
+			ctx = pkgcfg.UpdateContext(ctx, func(config *pkgcfg.Config) {
+				config.NetworkProviderType = pkgcfg.NetworkProviderTypeVPC
+				config.Features.BringYourOwnNetworkInterface = true
+			})
+			vm = &vmopv1.VirtualMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      vmName,
+					Namespace: vmNS,
+					UID:       "my-vm-uid",
+				},
+				Spec: vmopv1.VirtualMachineSpec{
+					Network: &vmopv1.VirtualMachineNetworkSpec{},
+				},
+			}
+			// The interface's device is not the first device, so the
+			// positional zip would record the wrong unit number.
+			moVM = moVMWithEthDevs(
+				vpcDev(4000, mac1, attach1, 7),
+				vpcDev(4001, mac2, attach2, 8))
+		})
+
+		It("records the unit number of the device that a managed SubnetPort identifies; no event", func() {
+			vm.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+				{
+					Name: "eth0",
+					Network: &vmopv1common.PartialObjectRef{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: vpcv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Subnet",
+						},
+						Name: subnetName,
+					},
+				},
+			}
+			client = builder.NewFakeClient(readySubnetPort(
+				network.VPCCRName(vmName, subnetName, "eth0"), mac2, attach2))
+
+			Expect(backfill.NICUnitNumbersFromMoVM(ctx, client, vm, moVM)).To(BeTrue())
+			Expect(vm.Spec.Network.Interfaces[0].UnitNumber).
+				To(Equal(ptr.To(int32(8))))
+			Expect(rec.Events).To(BeEmpty())
+		})
+
+		It("records the unit number of the device that an external SubnetPort identifies; no event", func() {
+			vm.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+				{
+					Name: "eth0",
+					ExternalRef: &vmopv1common.LocalObjectRef{
+						APIVersion: vpcv1alpha1.SchemeGroupVersion.String(),
+						Kind:       "SubnetPort",
+						Name:       byoName,
+					},
+				},
+			}
+			client = builder.NewFakeClient(readySubnetPort(byoName, mac2, attach2))
+
+			Expect(backfill.NICUnitNumbersFromMoVM(ctx, client, vm, moVM)).To(BeTrue())
+			Expect(vm.Spec.Network.Interfaces[0].UnitNumber).
+				To(Equal(ptr.To(int32(8))))
+			Expect(rec.Events).To(BeEmpty())
+		})
+
+		It("matches an external SubnetPort and a managed SubnetPort on the same VM; no event", func() {
+			vm.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
+				{
+					Name: "eth0",
+					ExternalRef: &vmopv1common.LocalObjectRef{
+						APIVersion: vpcv1alpha1.SchemeGroupVersion.String(),
+						Kind:       "SubnetPort",
+						Name:       byoName,
+					},
+				},
+				{
+					Name: "eth1",
+					Network: &vmopv1common.PartialObjectRef{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: vpcv1alpha1.SchemeGroupVersion.String(),
+							Kind:       "Subnet",
+						},
+						Name: subnetName,
+					},
+				},
+			}
+			client = builder.NewFakeClient(
+				readySubnetPort(byoName, mac2, attach2),
+				readySubnetPort(network.VPCCRName(vmName, subnetName, "eth1"), mac1, attach1))
+
+			Expect(backfill.NICUnitNumbersFromMoVM(ctx, client, vm, moVM)).To(BeTrue())
+			Expect(vm.Spec.Network.Interfaces[0].UnitNumber).
+				To(Equal(ptr.To(int32(8))))
+			Expect(vm.Spec.Network.Interfaces[1].UnitNumber).
 				To(Equal(ptr.To(int32(7))))
 			Expect(rec.Events).To(BeEmpty())
 		})

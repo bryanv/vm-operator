@@ -11,7 +11,6 @@ import (
 	"github.com/vmware/govmomi/object"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 
-	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
 	pkgerr "github.com/vmware-tanzu/vm-operator/pkg/errors"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
@@ -77,17 +76,12 @@ func (s *Session) reconcileNetwork(
 
 	backings, backingErr := network.EthernetCardBackings(vmCtx, vmCtx.VM, info)
 
-	st.Plan = network.BuildPlan(info, network.PlanInput{
-		Policy:     st.Policy,
-		PowerState: vmCtx.MoVM.Runtime.PowerState,
-		// Both powered-off dispatch paths, update and resize, apply the same
-		// planned changes, regardless of VMResizeCPUMemory and of
-		// MutableNetworks.
-		ApplyChanges:    true,
-		MutableNetworks: pkgcfg.FromContext(vmCtx).Features.MutableNetworks,
-		UnitNumbers:     pkgcfg.FromContext(vmCtx).Features.VMNetworkUnitNumbers,
-		CardBackings:    backings,
-	})
+	// Both powered-off dispatch paths, update and resize, apply the same
+	// planned changes, regardless of VMResizeCPUMemory and of
+	// MutableNetworks. Status builds its PlanInput with the same helper.
+	planInput := network.NewPlanInput(vmCtx, st, vmCtx.VM, vmCtx.MoVM)
+	planInput.CardBackings = backings
+	st.Plan = network.BuildPlan(info, planInput)
 
 	if d := network.PendingRetryAfter(info, st.Plan); d > st.RequeueAfter {
 		st.RequeueAfter = d

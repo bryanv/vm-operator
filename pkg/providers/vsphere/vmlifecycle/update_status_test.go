@@ -1704,6 +1704,12 @@ var _ = Describe("UpdateStatus", func() {
 					},
 				}
 
+				// The unit number is reported only with the feature, as the
+				// installed CRD may not have the field.
+				pkgcfg.SetContext(vmCtx, func(config *pkgcfg.Config) {
+					config.Features.VMNetworkUnitNumbers = true
+				})
+
 				data.NetworkPolicy.InterfaceStatus = true
 				data.NetworkInfo = info
 				data.NetworkDeviceKeysToSpecIdx[key0] = 0
@@ -1785,7 +1791,7 @@ var _ = Describe("UpdateStatus", func() {
 					expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady,
 						metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceProviderPendingReason)
 					Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady).Message).
-						To(Equal("waiting for the network interface"))
+						To(Equal("eth1 is waiting for its network provider resource: waiting for the network interface"))
 					expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
 						metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
 					expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
@@ -1933,14 +1939,48 @@ var _ = Describe("UpdateStatus", func() {
 					Expect(s.DeviceKey).To(Equal(key0))
 					Expect(s.Hardware).ToNot(BeNil())
 					Expect(s.IP).To(BeNil())
+					// The VM is powered on, so the replacement waits for power-off.
 					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
-						metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceAttachmentPendingReason)
+						metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
 					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
-						metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceAttachmentPendingReason)
+						metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
 					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
 						metav1.ConditionUnknown, vmopv1.VirtualMachineNetworkInterfaceAwaitingGuestReportReason)
 					Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
 					Expect(vmCtx.VM.Status.Network.IPStacks).To(BeEmpty())
+				})
+			})
+
+			When("the attachment is being replaced and the VM is powered off", func() {
+				BeforeEach(func() {
+					vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+					info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+					info.Interfaces[0].Provider.Ref = network.ProviderRef{
+						Type:      pkgcfg.NetworkProviderTypeVDS,
+						Namespace: "my-ns",
+						Name:      "my-res",
+					}
+				})
+
+				It("Spec 020 T025: reports AttachmentPending naming the adapter, interface and resource", func() {
+					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+						metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceAttachmentPendingReason)
+					Expect(cond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady).Message).To(Equal(
+						fmt.Sprintf("Adapter %d of eth0 is not attached to NetworkInterface my-ns/my-res yet; it is still on its previous attachment", key0)))
+				})
+
+				When("the provider resource is not ready", func() {
+					BeforeEach(func() {
+						info.Interfaces[0].Provider.Phase = network.ResolutionPending
+					})
+
+					It("Spec 020 T025: reports ReplacementPending with how to cancel", func() {
+						expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+							metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceReplacementPendingReason)
+						Expect(cond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady).Message).To(Equal(
+							fmt.Sprintf("Adapter %d of eth0 remains on its previous attachment while NetworkInterface my-ns/my-res is not ready. "+
+								"Once it is ready, the adapter is moved to it; restore the previous network in the spec to cancel", key0)))
+					})
 				})
 			})
 
@@ -2004,6 +2044,8 @@ var _ = Describe("UpdateStatus", func() {
 					vmCtx.VM.Spec.Network.Interfaces[1].UnitNumber = ptr.To(int32(9))
 					info.Interfaces[1].Spec.UnitNumber = ptr.To(int32(9))
 					info.Interfaces[1].Match = network.Match{Kind: network.MatchNone}
+					// While powered on, the missing adapter waits for power-off.
+					vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
 				})
 
 				It("reports no hardware for it and lists the other adapter unnamed", func() {
@@ -2069,6 +2111,547 @@ var _ = Describe("UpdateStatus", func() {
 					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
 						metav1.ConditionUnknown, vmlifecycle.NetworkInterfaceObservationUnavailableReason)
 					Expect(entry(eth0).Hardware).To(BeNil())
+				})
+			})
+
+			Context("Spec 020 T025: spec-first status feedback", func() {
+				const (
+					unit2 = int32(9)
+					ip2   = "192.168.30.2"
+				)
+
+				// withUnclaimed adds an adapter that no desired interface
+				// claims, with the given disposition.
+				withUnclaimed := func(d network.AdapterDisposition) {
+					info.Adapters = append(info.Adapters, adapter(key2, unit2, mac2))
+					info.Disposition = map[int32]network.AdapterDisposition{
+						key0: network.AdapterDispositionClaimed,
+						key1: network.AdapterDispositionClaimed,
+						key2: d,
+					}
+					vmCtx.MoVM.Guest.Net = append(vmCtx.MoVM.Guest.Net, guestNIC(key2, mac2, ip2))
+				}
+
+				unnamed := func() vmopv1.VirtualMachineNetworkInterfaceStatus {
+					GinkgoHelper()
+					Expect(names()).To(Equal([]string{eth0, eth1, ""}))
+					return vmCtx.VM.Status.Network.Interfaces[2]
+				}
+
+				// noAdapterYet makes eth1 a Ready interface that has no
+				// adapter, so an Add is needed.
+				noAdapterYet := func() {
+					info.Interfaces[1].Match = network.Match{Kind: network.MatchNone}
+					info.Adapters = info.Adapters[:1]
+					vmCtx.MoVM.Guest.Net = vmCtx.MoVM.Guest.Net[:1]
+				}
+
+				Context("the unit number", func() {
+					BeforeEach(func() {
+						pkgcfg.SetContext(vmCtx, func(config *pkgcfg.Config) {
+							config.Features.VMNetworkUnitNumbers = false
+						})
+						withUnclaimed(network.AdapterDispositionProtected)
+					})
+
+					It("Spec 020 T025: is not written without VMNetworkUnitNumbers", func() {
+						Expect(names()).To(Equal([]string{eth0, eth1, ""}))
+						for _, s := range vmCtx.VM.Status.Network.Interfaces {
+							Expect(s.DeviceKey).ToNot(BeZero())
+							Expect(s.UnitNumber).To(BeNil(), "adapter %d", s.DeviceKey)
+						}
+					})
+				})
+
+				Context("the transition time of a condition", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{
+							Phase:   network.ResolutionPending,
+							Message: "first message",
+						}
+					})
+
+					It("Spec 020 T025: is kept while the status is unchanged, even when the message changes", func() {
+						past := metav1.NewTime(time.Now().Add(-time.Hour).UTC().Truncate(time.Second))
+						for i := range vmCtx.VM.Status.Network.Interfaces {
+							for j := range vmCtx.VM.Status.Network.Interfaces[i].Conditions {
+								vmCtx.VM.Status.Network.Interfaces[i].Conditions[j].LastTransitionTime = past
+							}
+						}
+						Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady).Message).
+							To(HaveSuffix("first message"))
+
+						info.Interfaces[1].Provider.Message = "second message"
+						Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)
+						Expect(c.Message).To(HaveSuffix("second message"))
+						Expect(c.LastTransitionTime).To(Equal(past))
+					})
+				})
+
+				Context("a change that waits for power-off", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionReady}
+						noAdapterYet()
+					})
+
+					When("the VM is powered on", func() {
+						It("Spec 020 T025: reports PowerOffRequired with the next step", func() {
+							c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+							Expect(c.Status).To(Equal(metav1.ConditionFalse))
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(HavePrefix(`Add an adapter for network interface "eth1" requires the VM to be powered off. `))
+							Expect(c.Message).To(HaveSuffix(
+								"Set spec.powerState to PoweredOff, wait for the change to apply, then set it to PoweredOn"))
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+							Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady).Message).To(Equal(c.Message))
+
+							// The interface that needs no change is unaffected.
+							expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady, metav1.ConditionTrue, "")
+						})
+					})
+
+					When("the VM is powered off", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+						})
+
+						It("Spec 020 T025: keeps the DeviceNotPresent reason", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+						})
+					})
+
+					When("the VM is suspended", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStateSuspended
+						})
+
+						It("Spec 020 T025: reports PowerOffRequired", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+						})
+					})
+				})
+
+				When("the provider of an interface that needs an adapter is pending", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionPending}
+						noAdapterYet()
+					})
+
+					It("Spec 020 T025: keeps ProviderPending on a powered-on VM", func() {
+						expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+							metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceProviderPendingReason)
+						expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+							metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+					})
+				})
+
+				Context("an adapter that no interface owns and the planner removes", func() {
+					expectOneCondition := func() *metav1.Condition {
+						GinkgoHelper()
+						s := unnamed()
+						Expect(s.DeviceKey).To(Equal(key2))
+						Expect(s.Conditions).To(HaveLen(1))
+						c := s.Conditions[0]
+						Expect(c.Type).To(Equal(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady))
+						Expect(c.Status).To(Equal(metav1.ConditionFalse))
+						Expect(c.ObservedGeneration).To(Equal(int64(3)))
+						return &c
+					}
+
+					When("the VM is powered off and the adapter is unclaimed", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: reports RemovalPending", func() {
+							c := expectOneCondition()
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachineNetworkInterfaceRemovalPendingReason))
+							Expect(c.Message).To(Equal(
+								"Adapter 4002 at unit number 9 is not owned by any network interface; it is being removed"))
+						})
+					})
+
+					When("the VM is powered on and the adapter is unclaimed", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: reports PowerOffRequired", func() {
+							c := expectOneCondition()
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(ContainSubstring("Adapter 4002 at unit number 9 is not owned by any network interface"))
+							Expect(c.Message).To(HaveSuffix(
+								"Set spec.powerState to PoweredOff, wait for the change to apply, then set it to PoweredOn"))
+						})
+					})
+
+					When("the VM is suspended and the adapter is unclaimed", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStateSuspended
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: reports PowerOffRequired", func() {
+							Expect(expectOneCondition().Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+						})
+					})
+
+					When("the adapter is retiring and names its removed interface", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionRetiring)
+							info.RetiringInterface = map[int32]string{key2: "eth9"}
+						})
+
+						It("Spec 020 T025: names the interface in the message", func() {
+							c := expectOneCondition()
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
+							Expect(c.Message).To(ContainSubstring(
+								`Adapter 4002 at unit number 9 belonged to network interface "eth9", which is no longer in the spec`))
+						})
+					})
+
+					When("the adapter is retiring and its interface is unknown", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionRetiring)
+						})
+
+						It("Spec 020 T025: reports it as not owned", func() {
+							Expect(expectOneCondition().Message).To(ContainSubstring("is not owned by any network interface"))
+						})
+					})
+
+					When("the unit number is not known", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+							info.Adapters[2].UnitNumber = nil
+						})
+
+						It("Spec 020 T025: omits the unit number from the message", func() {
+							c := expectOneCondition()
+							Expect(c.Message).To(ContainSubstring("Adapter 4002 is not owned by any network interface"))
+							Expect(c.Message).ToNot(ContainSubstring("unit number"))
+						})
+					})
+
+					When("the adapter is protected", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionProtected)
+						})
+
+						It("Spec 020 T025: has no conditions", func() {
+							s := unnamed()
+							Expect(s.DeviceKey).To(Equal(key2))
+							Expect(s.Conditions).To(BeEmpty())
+						})
+					})
+
+					When("the network is disabled", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+							info.Enabled = false
+							info.Interfaces = nil
+							vmCtx.VM.Spec.Network = &vmopv1.VirtualMachineNetworkSpec{Disabled: true}
+						})
+
+						It("Spec 020 T025: reports the removal the planner proposes", func() {
+							// The planner removes every adapter of a VM whose
+							// network is disabled, so status reports it as
+							// the planner decides it.
+							Expect(names()).To(HaveEach(BeEmpty()))
+							var found bool
+							for _, s := range vmCtx.VM.Status.Network.Interfaces {
+								if s.DeviceKey != key2 {
+									continue
+								}
+								found = true
+								Expect(s.Conditions).To(HaveLen(1))
+								Expect(s.Conditions[0].Type).To(Equal(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady))
+								Expect(s.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
+							}
+							Expect(found).To(BeTrue())
+						})
+					})
+
+					When("a previous pass reported the adapter", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: keeps the transition time of the unchanged status", func() {
+							past := metav1.NewTime(time.Now().Add(-time.Hour).UTC().Truncate(time.Second))
+							vmCtx.VM.Status.Network.Interfaces[2].Conditions[0].LastTransitionTime = past
+
+							// The VM is powered off now, so the reason changes
+							// but the status stays False.
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+							Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+
+							c := unnamed().Conditions[0]
+							Expect(c.Reason).To(Equal(vmopv1.VirtualMachineNetworkInterfaceRemovalPendingReason))
+							Expect(c.LastTransitionTime).To(Equal(past))
+						})
+					})
+				})
+
+				Context("the interface transition Events", func() {
+					var recorded chan string
+
+					reconcile := func() {
+						GinkgoHelper()
+						Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+					}
+
+					// drain returns the Events the recorder captured since the
+					// last call.
+					drain := func() []string {
+						var out []string
+						for {
+							select {
+							case e := <-recorded:
+								out = append(out, e)
+							default:
+								return out
+							}
+						}
+					}
+
+					BeforeEach(func() {
+						recorded = make(chan string, 64)
+						vmCtx.Context = record.WithContext(
+							vmCtx.Context,
+							record.New(&events.FakeRecorder{Events: recorded}))
+					})
+
+					When("an interface is Ready the first time it is reported", func() {
+						It("Spec 020 T025: emits nothing, now or on a later unchanged pass", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady, metav1.ConditionTrue, "")
+							Expect(drain()).To(BeEmpty())
+
+							reconcile()
+							Expect(drain()).To(BeEmpty())
+						})
+					})
+
+					When("an interface is waiting for its provider", func() {
+						BeforeEach(func() {
+							info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionPending}
+						})
+
+						It("Spec 020 T025: emits one Normal Event when it becomes Ready, and not again", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady, metav1.ConditionFalse, "")
+							Expect(drain()).To(BeEmpty())
+
+							info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionReady}
+							reconcile()
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady, metav1.ConditionTrue, "")
+							Expect(drain()).To(ConsistOf(And(
+								HavePrefix("Normal "),
+								ContainSubstring(vmlifecycle.NetworkInterfaceReadyEventReason),
+								ContainSubstring(`Network interface "eth1" is ready`))))
+
+							reconcile()
+							Expect(drain()).To(BeEmpty())
+						})
+
+						It("Spec 020 T025: emits nothing while it remains not Ready", func() {
+							info.Interfaces[1].Provider.Message = "still waiting"
+							reconcile()
+							Expect(drain()).To(BeEmpty())
+						})
+					})
+
+					When("a change waits for power-off", func() {
+						BeforeEach(func() {
+							info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionReady}
+							noAdapterYet()
+						})
+
+						It("Spec 020 T025: emits one Warning Event the first time, and not on the next pass", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+							Expect(drain()).To(ConsistOf(And(
+								HavePrefix("Warning "),
+								ContainSubstring(vmlifecycle.NetworkInterfacePowerOffRequiredEventReason),
+								ContainSubstring(`Add an adapter for network interface "eth1" requires the VM to be powered off`))))
+
+							reconcile()
+							Expect(drain()).To(BeEmpty())
+						})
+
+						It("Spec 020 T025: emits again when the reason changes away and back", func() {
+							drain()
+
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+							reconcile()
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason)
+							Expect(drain()).To(BeEmpty())
+
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+							reconcile()
+							Expect(drain()).To(ConsistOf(ContainSubstring(
+								vmlifecycle.NetworkInterfacePowerOffRequiredEventReason)))
+						})
+					})
+
+					When("an adapter that no interface owns waits for power-off", func() {
+						BeforeEach(func() {
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: emits one Warning Event for the adapter, and not on the next pass", func() {
+							Expect(drain()).To(ConsistOf(And(
+								HavePrefix("Warning "),
+								ContainSubstring(vmlifecycle.NetworkInterfacePowerOffRequiredEventReason),
+								ContainSubstring("Adapter 4002 at unit number 9 is not owned by any network interface"))))
+
+							reconcile()
+							Expect(drain()).To(BeEmpty())
+						})
+					})
+
+					When("an adapter that no interface owns is removed while the VM is powered off", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+							withUnclaimed(network.AdapterDispositionUnclaimed)
+						})
+
+						It("Spec 020 T025: emits nothing", func() {
+							Expect(unnamed().Conditions[0].Reason).
+								To(Equal(vmopv1.VirtualMachineNetworkInterfaceRemovalPendingReason))
+							Expect(drain()).To(BeEmpty())
+						})
+					})
+				})
+
+				DescribeTable("the provider resource a pending interface waits for",
+					func(
+						providerType pkgcfg.NetworkProviderType,
+						networkName string,
+						providerMsg string,
+						expected string) {
+
+						info.Interfaces[1].Provider = network.Resolution{
+							Phase: network.ResolutionPending,
+							Ref: network.ProviderRef{
+								Type:      providerType,
+								Namespace: "my-ns",
+								Name:      "my-res",
+							},
+							Message: providerMsg,
+						}
+						if networkName != "" {
+							info.Interfaces[1].Spec.Network = &vmopv1common.PartialObjectRef{Name: networkName}
+						}
+						Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)
+						Expect(c.Status).To(Equal(metav1.ConditionFalse))
+						Expect(c.Message).To(Equal(expected))
+					},
+					Entry("Spec 020 T025: a VDS NetworkInterface with a provider message",
+						pkgcfg.NetworkProviderTypeVDS, "",
+						"not ready",
+						"eth1 is waiting for NetworkInterface my-ns/my-res: not ready"),
+					Entry("Spec 020 T025: an NSXT VirtualNetworkInterface of a named network",
+						pkgcfg.NetworkProviderTypeNSXT, "my-net",
+						"not ready",
+						"eth1 is waiting for VirtualNetworkInterface my-ns/my-res of network my-net: not ready"),
+					Entry("Spec 020 T025: a VPC SubnetPort without a provider message",
+						pkgcfg.NetworkProviderTypeVPC, "",
+						"",
+						"eth1 is waiting for SubnetPort my-ns/my-res. Inspect that resource's status"),
+					Entry("Spec 020 T025: a named network",
+						pkgcfg.NetworkProviderTypeNamed, "",
+						"missing",
+						"eth1 is waiting for network my-ns/my-res: missing"),
+				)
+
+				When("the provider reference has no name", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionPending}
+					})
+
+					It("Spec 020 T025: names its network provider resource generically", func() {
+						Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady).Message).To(Equal(
+							"eth1 is waiting for its network provider resource. Inspect that resource's status"))
+					})
+				})
+
+				When("the provider resource reports a failure", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{
+							Phase: network.ResolutionFailed,
+							Ref: network.ProviderRef{
+								Type:      pkgcfg.NetworkProviderTypeVDS,
+								Namespace: "my-ns",
+								Name:      "my-res",
+							},
+							Message: "bad backing",
+						}
+					})
+
+					It("Spec 020 T025: says the interface cannot use the resource", func() {
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)
+						Expect(c.Status).To(Equal(metav1.ConditionFalse))
+						Expect(c.Message).To(Equal(
+							"eth1 cannot use NetworkInterface my-ns/my-res, which reports a failure: bad backing"))
+					})
+
+					It("Spec 020 T025: points at the resource when it has no message", func() {
+						info.Interfaces[1].Provider.Message = ""
+						Expect(vmlifecycle.ReconcileStatus(vmCtx, ctx.Client, vcVM, data)).To(Succeed())
+						Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady).Message).To(Equal(
+							"eth1 cannot use NetworkInterface my-ns/my-res, which reports a failure. Inspect that resource's status"))
+					})
+				})
+
+				When("the provider outcome is unknown without a message", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionUnknown}
+					})
+
+					It("Spec 020 T025: says the state could not be read and to inspect the resource", func() {
+						Expect(cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady).Message).To(Equal(
+							"The state of its network provider resource for eth1 could not be read. Inspect that resource's status"))
+					})
+				})
+
+				When("the provider outcome is unknown", func() {
+					BeforeEach(func() {
+						info.Interfaces[1].Provider = network.Resolution{
+							Phase:   network.ResolutionUnknown,
+							Message: "lookup failed",
+						}
+					})
+
+					It("Spec 020 T025: reports ProviderReady Unknown with the waiting message", func() {
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)
+						Expect(c.Status).To(Equal(metav1.ConditionUnknown))
+						Expect(c.Message).To(Equal("The state of its network provider resource for eth1 could not be read: lookup failed"))
+					})
+				})
+
+				When("VMware Tools has no record for the adapter", func() {
+					BeforeEach(func() {
+						vmCtx.MoVM.Guest.Net = vmCtx.MoVM.Guest.Net[:1]
+					})
+
+					It("Spec 020 T025: hints at status.network.config in the GuestInfoValid message", func() {
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)
+						Expect(c.Status).To(Equal(metav1.ConditionUnknown))
+						Expect(c.Reason).To(Equal(vmopv1.VirtualMachineNetworkInterfaceNotReportedReason))
+						Expect(c.Message).To(ContainSubstring("VMware Tools has not reported guest information for adapter 4001."))
+						Expect(c.Message).To(ContainSubstring("status.network.config"))
+					})
 				})
 			})
 		})
@@ -8555,3 +9138,108 @@ func snapshotRefManaged(snapshotName string) *vmopv1.VirtualMachineSnapshotRefer
 		Name: snapshotName,
 	}
 }
+
+var _ = Describe("SeedNetworkInterfaceStatus", func() {
+	var (
+		vm   *vmopv1.VirtualMachine
+		info *network.Info
+	)
+
+	BeforeEach(func() {
+		vm = &vmopv1.VirtualMachine{
+			ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Spec: vmopv1.VirtualMachineSpec{
+				Network: &vmopv1.VirtualMachineNetworkSpec{
+					Interfaces: []vmopv1.VirtualMachineNetworkInterfaceSpec{
+						{Name: "eth0"},
+						{Name: "eth1"},
+					},
+				},
+			},
+		}
+		info = &network.Info{
+			Enabled: true,
+			Interfaces: []network.InterfaceState{
+				{
+					Spec:     vm.Spec.Network.Interfaces[0],
+					Provider: network.Resolution{Phase: network.ResolutionReady},
+					Match:    network.Match{Kind: network.MatchNone},
+				},
+				{
+					Spec:     vm.Spec.Network.Interfaces[1],
+					Provider: network.Resolution{Phase: network.ResolutionPending},
+					Match:    network.Match{Kind: network.MatchNone},
+				},
+			},
+		}
+	})
+
+	It("Spec 020 T025: reports one entry per interface in spec order without hardware", func() {
+		vmlifecycle.SeedNetworkInterfaceStatus(vm, info)
+
+		Expect(vm.Status.Network).ToNot(BeNil())
+		ifaces := vm.Status.Network.Interfaces
+		Expect(ifaces).To(HaveLen(2))
+		Expect(ifaces[0].Name).To(Equal("eth0"))
+		Expect(ifaces[1].Name).To(Equal("eth1"))
+
+		for _, s := range ifaces {
+			Expect(s.DeviceKey).To(BeZero())
+			Expect(s.UnitNumber).To(BeNil())
+			Expect(s.Hardware).To(BeNil())
+			conds := conditions.Conditions(s.Conditions)
+			Expect(conds.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).To(BeTrue())
+			Expect(conds.GetReason(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).
+				To(Equal(vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason))
+		}
+
+		ready := conditions.Conditions(ifaces[0].Conditions)
+		Expect(ready.IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).To(BeTrue())
+
+		pending := conditions.Conditions(ifaces[1].Conditions)
+		Expect(pending.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).To(BeTrue())
+		Expect(pending.GetReason(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).
+			To(Equal(vmopv1.VirtualMachineNetworkInterfaceProviderPendingReason))
+	})
+
+	It("Spec 020 T025: preserves the other fields of status.network", func() {
+		vm.Status.Network = &vmopv1.VirtualMachineNetworkStatus{
+			PrimaryIP4: "192.168.0.2",
+			Config: &vmopv1.VirtualMachineNetworkConfigStatus{
+				Interfaces: []vmopv1.VirtualMachineNetworkConfigInterfaceStatus{{Name: "eth0"}},
+			},
+			Interfaces: []vmopv1.VirtualMachineNetworkInterfaceStatus{{Name: "stale"}},
+		}
+
+		vmlifecycle.SeedNetworkInterfaceStatus(vm, info)
+
+		Expect(vm.Status.Network.PrimaryIP4).To(Equal("192.168.0.2"))
+		Expect(vm.Status.Network.Config).ToNot(BeNil())
+		Expect(vm.Status.Network.Config.Interfaces).To(HaveLen(1))
+		Expect(vm.Status.Network.Interfaces).To(HaveLen(2))
+		Expect(vm.Status.Network.Interfaces[0].Name).To(Equal("eth0"))
+	})
+
+	It("Spec 020 T025: clears the interfaces when the network is disabled", func() {
+		vm.Spec.Network.Disabled = true
+		info = &network.Info{}
+		vm.Status.Network = &vmopv1.VirtualMachineNetworkStatus{
+			PrimaryIP4: "192.168.0.2",
+			Interfaces: []vmopv1.VirtualMachineNetworkInterfaceStatus{{Name: "eth0"}},
+		}
+
+		vmlifecycle.SeedNetworkInterfaceStatus(vm, info)
+
+		Expect(vm.Status.Network.Interfaces).To(BeNil())
+		Expect(vm.Status.Network.PrimaryIP4).To(Equal("192.168.0.2"))
+	})
+
+	It("Spec 020 T025: leaves status.network nil when there are no interfaces", func() {
+		vm.Spec.Network = nil
+		info = &network.Info{}
+
+		vmlifecycle.SeedNetworkInterfaceStatus(vm, info)
+
+		Expect(vm.Status.Network).To(BeNil())
+	})
+})

@@ -40,6 +40,7 @@ import (
 	"github.com/vmware-tanzu/vm-operator/pkg/providers"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
+	vmoprecord "github.com/vmware-tanzu/vm-operator/pkg/record"
 	"github.com/vmware-tanzu/vm-operator/pkg/util"
 	netsetutil "github.com/vmware-tanzu/vm-operator/pkg/util/kube/networksettings"
 	"github.com/vmware-tanzu/vm-operator/pkg/util/ptr"
@@ -47,6 +48,7 @@ import (
 	"github.com/vmware-tanzu/vm-operator/test/builder"
 )
 
+//nolint:gocyclo // A Ginkgo container: every spec closure adds to the count.
 func vmNetworkTests() {
 
 	const (
@@ -1650,6 +1652,168 @@ func vmNetworkTests() {
 							Expect(pendingConds.IsUnknown(vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)).To(BeTrue())
 						})
 					})
+
+					// Spec 020 T025: while an interface is pending, the
+					// status.network.config of the settled interfaces is still
+					// published, without bootstrap, and the pending interface
+					// has no entry.
+					Context("Spec 020 T025: status.network.config while an interface is pending", func() {
+						const staleIP = "10.99.99.99/24"
+
+						configNames := func() []string {
+							GinkgoHelper()
+							var names []string
+							if vm.Status.Network != nil && vm.Status.Network.Config != nil {
+								for _, i := range vm.Status.Network.Config.Interfaces {
+									names = append(names, i.Name)
+								}
+							}
+							return names
+						}
+
+						presetConfig := func() {
+							vm.Status.Network.Config = &vmopv1.VirtualMachineNetworkConfigStatus{
+								Interfaces: []vmopv1.VirtualMachineNetworkConfigInterfaceStatus{
+									{
+										Name: interfaceName0,
+										IP: &vmopv1.VirtualMachineNetworkConfigInterfaceIPStatus{
+											Addresses: []string{staleIP},
+										},
+									},
+									{
+										Name: interfaceName1,
+										IP: &vmopv1.VirtualMachineNetworkConfigInterfaceIPStatus{
+											Addresses: []string{staleIP},
+										},
+									},
+								},
+							}
+						}
+
+						When("the policy is on", func() {
+							BeforeEach(func() {
+								parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+									p.InterfaceStatus = true
+								})
+							})
+
+							It("Spec 020 T025: publishes the ready interface and omits the pending one", func() {
+								createPoweredOnVM()
+								Expect(configNames()).To(ConsistOf(interfaceName0))
+
+								addPendingInterface()
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(pkgerr.IsRequeueError(err)).To(BeTrue(), "err: %v", err)
+
+								Expect(configNames()).To(Equal([]string{interfaceName0}))
+							})
+
+							It("Spec 020 T025: removes the stale entry of the pending interface", func() {
+								createPoweredOnVM()
+
+								addPendingInterface()
+								presetConfig()
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(pkgerr.IsRequeueError(err)).To(BeTrue(), "err: %v", err)
+
+								Expect(configNames()).To(Equal([]string{interfaceName0}))
+								ip := vm.Status.Network.Config.Interfaces[0].IP
+								Expect(ip).ToNot(BeNil())
+								Expect(ip.Addresses).ToNot(ContainElement(staleIP))
+							})
+						})
+
+						When("the policy is off", func() {
+							It("Spec 020 T025: leaves status.network.config as it was", func() {
+								createPoweredOnVM()
+
+								addPendingInterface()
+								presetConfig()
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(pkgerr.IsRequeueError(err)).To(BeTrue(), "err: %v", err)
+
+								Expect(configNames()).To(Equal([]string{interfaceName0, interfaceName1}))
+								for _, i := range vm.Status.Network.Config.Interfaces {
+									Expect(i.IP.Addresses).To(Equal([]string{staleIP}))
+								}
+							})
+						})
+					})
+
+					// Spec 020 T025: when creation waits for a provider
+					// resource, the interface's status entry is seeded before
+					// the vSphere VM exists.
+					Context("Spec 020 T025: creation waits for a pending provider resource", func() {
+						When("the policy is on", func() {
+							BeforeEach(func() {
+								parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+									p.InterfaceStatus = true
+								})
+							})
+
+							It("Spec 020 T025: reports the interface as ProviderPending before the VM exists", func() {
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+								Expect(vm.Status.UniqueID).To(BeEmpty())
+
+								Expect(vm.Status.Network).ToNot(BeNil())
+								ifaces := vm.Status.Network.Interfaces
+								Expect(ifaces).To(HaveLen(1))
+								Expect(ifaces[0].Name).To(Equal(interfaceName0))
+								Expect(ifaces[0].DeviceKey).To(BeZero())
+								Expect(ifaces[0].Hardware).To(BeNil())
+
+								conds := conditions.Conditions(ifaces[0].Conditions)
+								Expect(conds.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).To(BeTrue())
+								Expect(conds.GetReason(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).
+									To(Equal(vmopv1.VirtualMachineNetworkInterfaceProviderPendingReason))
+								Expect(conds.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).To(BeTrue())
+								Expect(conds.GetReason(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).
+									To(Equal(vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason))
+							})
+						})
+
+						When("the policy is on and creation fails before networking", func() {
+							BeforeEach(func() {
+								parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+									p.InterfaceStatus = true
+								})
+							})
+
+							It("Spec 020 T025: still reports every desired interface when the class does not exist", func() {
+								vm.Spec.ClassName = "does-not-exist"
+
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(err).To(HaveOccurred())
+								Expect(err).ToNot(MatchError(network.ErrNetworkInterfaceNotReady))
+								Expect(vm.Status.UniqueID).To(BeEmpty())
+
+								expectDesiredInterfacesSeeded(vm)
+							})
+
+							It("Spec 020 T025: still reports every desired interface when the image does not exist", func() {
+								vm.Spec.Image = nil
+								vm.Spec.ImageName = "vmi-does-not-exist"
+
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(err).To(HaveOccurred())
+								Expect(err).ToNot(MatchError(network.ErrNetworkInterfaceNotReady))
+
+								expectDesiredInterfacesSeeded(vm)
+							})
+						})
+
+						When("the policy is off", func() {
+							It("Spec 020 T025: reports no interface entries", func() {
+								err := createOrUpdateVM(ctx, vmProvider, vm)
+								Expect(err).To(MatchError(network.ErrNetworkInterfaceNotReady))
+
+								if vm.Status.Network != nil {
+									Expect(vm.Status.Network.Interfaces).To(BeEmpty())
+								}
+							})
+						})
+					})
 				},
 				Entry("VDS", builder.NetworkEnvVDS),
 				Entry("NSX-T", builder.NetworkEnvNSXT),
@@ -1826,6 +1990,146 @@ func vmNetworkTests() {
 							Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).
 								To(HaveField("ObjectMeta.UID", oldCR.GetUID()))
 							Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+						})
+					})
+
+					// Spec 020 T025: the cleanup condition and its Event are
+					// reported only with spec-first interface status.
+					Context("Spec 020 T025: cleanup reporting", func() {
+						var (
+							failDelete bool
+							recorder   vmoprecord.Recorder
+							events     chan string
+						)
+
+						BeforeEach(func() {
+							failDelete = false
+							recorder, events = builder.NewFakeRecorder()
+						})
+
+						// failingProvider returns a provider whose client
+						// fails every Delete while failDelete is true.
+						failingProvider := func() providers.VirtualMachineProviderInterface {
+							c := &deleteFailingClient{Client: ctx.Client, fail: &failDelete}
+							return vsphere.NewVSphereVMProviderFromClient(ctx, c, ctx.Recorder)
+						}
+
+						// pass runs one update pass that records Events to
+						// the recorder of this context.
+						pass := func(p providers.VirtualMachineProviderInterface) error {
+							return p.CreateOrUpdateVirtualMachine(
+								vmoprecord.WithContext(ctxop.WithContext(ctx), recorder), vm)
+						}
+
+						// moveToNewNetwork leaves the old resource unused by
+						// every adapter, so that the next pass retires it.
+						moveToNewNetwork := func(p providers.VirtualMachineProviderInterface) {
+							GinkgoHelper()
+
+							createVM(vmopv1.VirtualMachinePowerStateOff)
+							useNetwork(networkName1)
+							Expect(pkgerr.IsRequeueError(pass(p))).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[0], 1)
+							Expect(pass(p)).To(MatchError(vsphere.ErrReconfigure))
+							Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).ToNot(BeNil())
+						}
+
+						drainEvents := func() []string { return drainRecordedEvents(events) }
+
+						cleanupEvents := cleanupFailedEvents
+
+						Context("with spec-first interface status", func() {
+							BeforeEach(func() {
+								parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+									p.InterfaceStatus = true
+								})
+							})
+
+							It("Spec 020 T025: sets the condition and emits one Warning Event when the delete fails", func() {
+								p := failingProvider()
+								moveToNewNetwork(p)
+								drainEvents()
+
+								failDelete = true
+								Expect(pkgerr.IsRequeueError(pass(p))).To(BeTrue())
+
+								c := conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)
+								Expect(c).ToNot(BeNil())
+								Expect(c.Status).To(Equal(metav1.ConditionFalse))
+								Expect(c.Reason).To(Equal(network.ResourcesCleanedUpReasonFailed))
+								Expect(c.Message).To(MatchRegexp(
+									`(NetworkInterface|VirtualNetworkInterface|SubnetPort) .*could not be cleaned up \(DeleteFailed\)`))
+
+								evs := cleanupEvents(drainEvents())
+								Expect(evs).To(HaveLen(1))
+								Expect(evs[0]).To(ContainSubstring("Warning"))
+								Expect(evs[0]).To(ContainSubstring(c.Message))
+
+								By("a retry that fails again does not emit another Event", func() {
+									Expect(pkgerr.IsRequeueError(pass(p))).To(BeTrue())
+									Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).ToNot(BeNil())
+									Expect(cleanupEvents(drainEvents())).To(BeEmpty())
+								})
+
+								By("a retry that succeeds removes the condition", func() {
+									failDelete = false
+									Expect(pass(p)).To(Succeed())
+									np.assertNetworkInterfacesDNE(ctx, vm, networkName0, interfaceName0)
+									Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).To(BeNil())
+									Expect(cleanupEvents(drainEvents())).To(BeEmpty())
+								})
+							})
+
+							It("Spec 020 T025: keeps the condition when the provider resources cannot be listed", func() {
+								p := failingProvider()
+								moveToNewNetwork(p)
+								drainEvents()
+
+								failDelete = true
+								Expect(pkgerr.IsRequeueError(pass(p))).To(BeTrue())
+								Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).ToNot(BeNil())
+
+								By("a pass whose list fails does not remove it", func() {
+									failDelete = false
+									failList := true
+									lp := vsphere.NewVSphereVMProviderFromClient(ctx,
+										&listFailingClient{Client: ctx.Client, fail: &failList}, ctx.Recorder)
+									_ = pass(lp)
+									c := conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)
+									Expect(c).ToNot(BeNil())
+									Expect(c.Reason).To(Equal(network.ResourcesCleanedUpReasonFailed))
+								})
+
+								By("a later complete pass removes it", func() {
+									Expect(pass(p)).To(Succeed())
+									Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).To(BeNil())
+								})
+							})
+
+							It("Spec 020 T025: leaves the condition absent when the delete succeeds", func() {
+								p := failingProvider()
+								moveToNewNetwork(p)
+								drainEvents()
+
+								Expect(pass(p)).To(Succeed())
+								np.assertNetworkInterfacesDNE(ctx, vm, networkName0, interfaceName0)
+								Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).To(BeNil())
+								Expect(cleanupEvents(drainEvents())).To(BeEmpty())
+							})
+						})
+
+						Context("without spec-first interface status", func() {
+							It("Spec 020 T025: never sets the condition or emits the Event when the delete fails", func() {
+								p := failingProvider()
+								moveToNewNetwork(p)
+								drainEvents()
+
+								failDelete = true
+								Expect(pkgerr.IsRequeueError(pass(p))).To(BeTrue())
+								Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).ToNot(BeNil())
+								Expect(conditions.Get(vm, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).To(BeNil())
+								Expect(cleanupEvents(drainEvents())).To(BeEmpty())
+							})
 						})
 					})
 				},
@@ -2264,6 +2568,93 @@ func statusInterfaceMACs(vm *vmopv1.VirtualMachine) map[int32]string {
 	for _, iface := range vm.Status.Network.Interfaces {
 		if iface.IP != nil {
 			out[iface.DeviceKey] = strings.ToLower(iface.IP.MACAddr)
+		}
+	}
+	return out
+}
+
+// expectDesiredInterfacesSeeded asserts that status.network.interfaces has one
+// entry per desired interface that is not ProviderReady and whose hardware is
+// not present.
+func expectDesiredInterfacesSeeded(vm *vmopv1.VirtualMachine) {
+	GinkgoHelper()
+
+	Expect(vm.Status.Network).ToNot(BeNil())
+	ifaces := vm.Status.Network.Interfaces
+	Expect(ifaces).To(HaveLen(len(vm.Spec.Network.Interfaces)))
+	Expect(ifaces).ToNot(BeEmpty())
+	for i := range ifaces {
+		Expect(ifaces[i].Name).To(Equal(vm.Spec.Network.Interfaces[i].Name))
+		conds := conditions.Conditions(ifaces[i].Conditions)
+		Expect(conds.IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady)).To(BeFalse())
+		Expect(conds.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).To(BeTrue())
+		Expect(conds.GetReason(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).
+			To(Equal(vmopv1.VirtualMachineNetworkInterfaceDeviceNotPresentReason))
+	}
+}
+
+// listFailingClient fails every List of a provider network resource while
+// *fail is true.
+type listFailingClient struct {
+	client.Client
+	fail *bool
+}
+
+func (c *listFailingClient) List(
+	ctx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption) error {
+
+	if *c.fail {
+		switch list.(type) {
+		case *vmopv1.VirtualMachineList:
+		default:
+			if strings.Contains(fmt.Sprintf("%T", list), "NetworkInterfaceList") ||
+				strings.Contains(fmt.Sprintf("%T", list), "SubnetPortList") {
+
+				return fmt.Errorf("injected list failure")
+			}
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// deleteFailingClient fails every Delete while *fail is true.
+type deleteFailingClient struct {
+	client.Client
+	fail *bool
+}
+
+func (c *deleteFailingClient) Delete(
+	ctx context.Context,
+	obj client.Object,
+	opts ...client.DeleteOption) error {
+
+	if *c.fail {
+		return fmt.Errorf("injected delete failure")
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// drainRecordedEvents returns the Events captured on the channel so far.
+func drainRecordedEvents(events chan string) []string {
+	var out []string
+	for {
+		select {
+		case e := <-events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+// cleanupFailedEvents returns the NetworkResourceCleanupFailed Events.
+func cleanupFailedEvents(all []string) []string {
+	var out []string
+	for _, e := range all {
+		if strings.Contains(e, "NetworkResourceCleanupFailed") {
+			out = append(out, e)
 		}
 	}
 	return out

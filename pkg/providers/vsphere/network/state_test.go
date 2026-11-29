@@ -70,14 +70,18 @@ var _ = Describe("ReconcileState", Label(testlabels.API), func() {
 				To(Equal(network.Policy{}))
 		})
 
-		It("returns every field false even when VMNetworkHotPlug is enabled", func() {
+		It("returns only the wired fields when VMNetworkHotPlug is enabled", func() {
 			ctx := pkgcfg.UpdateContext(
 				pkgcfg.NewContextWithDefaultConfig(),
 				func(config *pkgcfg.Config) {
 					config.Features.VMNetworkHotPlug = true
 				})
 			Expect(pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug).To(BeTrue())
-			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{}))
+			// Spec 020 T025 wires InterfaceStatus. The other fields are
+			// wired by the last task of their delivery groups.
+			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{
+				InterfaceStatus: true,
+			}))
 		})
 
 		It("applies a policy override after reading the capability", func() {
@@ -87,10 +91,11 @@ var _ = Describe("ReconcileState", Label(testlabels.API), func() {
 					config.Features.VMNetworkHotPlug = true
 				})
 			ctx = network.WithPolicyOverride(ctx, func(p *network.Policy) {
-				p.InterfaceStatus = true
+				p.InterfaceStatus = false
+				p.LiveChanges = true
 			})
 			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{
-				InterfaceStatus: true,
+				LiveChanges: true,
 			}))
 		})
 	})

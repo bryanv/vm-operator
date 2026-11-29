@@ -524,11 +524,33 @@ func reconcileStatusGuest(
 	}
 
 	if data.NetworkPolicy.InterfaceStatus {
+		features := pkgcfg.FromContext(vmCtx).Features
 		updateSpecFirstNetworkStatus(
 			vmCtx.VM,
 			vmCtx.MoVM,
 			extraConfig,
-			data.NetworkInfo)
+			data.NetworkInfo,
+			specFirstOptions{
+				unitNumbers: features.VMNetworkUnitNumbers,
+				// The planner's decision for the same observation, so that
+				// status reports a change that waits for power-off as the
+				// planner defers it, including on a pass that does not plan.
+				actions: network.ProposedActions(data.NetworkInfo, network.PlanInput{
+					Policy:          data.NetworkPolicy,
+					PowerState:      vmCtx.MoVM.Runtime.PowerState,
+					ApplyChanges:    true,
+					MutableNetworks: features.MutableNetworks,
+					UnitNumbers:     features.VMNetworkUnitNumbers,
+				}),
+				emit: func(e interfaceEvent) {
+					recorder := vmoprecord.FromContext(vmCtx)
+					if e.warning {
+						recorder.Warnf(vmCtx.VM, e.reason, "%s", e.message)
+					} else {
+						recorder.Eventf(vmCtx.VM, e.reason, "%s", e.message)
+					}
+				},
+			})
 	} else {
 		updateGuestNetworkStatus(
 			vmCtx.VM,
@@ -1398,6 +1420,23 @@ const (
 	NetworkInterfaceObservationUnavailableReason = "ObservationUnavailable"
 )
 
+// specFirstOptions holds the inputs of the spec-first interface status
+// besides the VM and its observation.
+type specFirstOptions struct {
+	// unitNumbers is the value of the VMNetworkUnitNumbers feature. Without
+	// it, status.network.interfaces[].unitNumber is not written, as the
+	// installed CRD does not have the field.
+	unitNumbers bool
+
+	// actions are the planner's proposed actions for the observation, from
+	// network.ProposedActions. They describe the hardware changes that are
+	// waiting for power-off and the adapters that are being removed.
+	actions []network.Action
+
+	// emit, when not nil, is called for each interface transition Event.
+	emit func(interfaceEvent)
+}
+
 // specFirstNetworkStatus is the spec-first assembly of the interface status
 // entries of one pass.
 type specFirstNetworkStatus struct {
@@ -1416,6 +1455,68 @@ type specFirstNetworkStatus struct {
 	// invalidated is true when the guest information of an interface was
 	// withheld because its attachment is changing.
 	invalidated bool
+
+	// events are the interface transitions to report as Events.
+	events []interfaceEvent
+}
+
+// interfaceEvent is an Event about a transition of an interface status
+// entry.
+type interfaceEvent struct {
+	warning bool
+	reason  string
+	message string
+}
+
+// Reasons of the Events about interface status transitions.
+const (
+	// NetworkInterfaceReadyEventReason is used when a desired interface
+	// becomes Ready after it was not.
+	NetworkInterfaceReadyEventReason = "NetworkInterfaceReady"
+
+	// NetworkInterfacePowerOffRequiredEventReason is used when a network
+	// change starts to wait for the VM to be powered off.
+	NetworkInterfacePowerOffRequiredEventReason = "NetworkInterfacePowerOffRequired"
+)
+
+// transitionEvents returns the Events for the transition of an interface
+// status entry from the conditions prev to the conditions cur. Only
+// transitions are reported, so an unchanged wait is not reported again on
+// every pass:
+//
+//   - Ready becoming True after it was reported and not True, e.g. once a
+//     planned Add or Replace is observed. An entry that is Ready when it is
+//     first reported, e.g. after the capability is enabled, is not reported.
+//   - HardwareReady becoming False with PowerOffRequired, including for a
+//     new entry.
+func transitionEvents(subject string, prev, cur []metav1.Condition) []interfaceEvent {
+	var out []interfaceEvent
+	old, now := conditions.Conditions(prev), conditions.Conditions(cur)
+
+	if r := now.Get(vmopv1.VirtualMachineNetworkInterfaceConditionReady); r != nil &&
+		r.Status == metav1.ConditionTrue {
+
+		if p := old.Get(r.Type); p != nil && p.Status != metav1.ConditionTrue {
+			out = append(out, interfaceEvent{
+				reason:  NetworkInterfaceReadyEventReason,
+				message: fmt.Sprintf("%s is ready", subject),
+			})
+		}
+	}
+
+	if h := now.Get(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady); h != nil &&
+		h.Status == metav1.ConditionFalse && h.Reason == network.PlanReasonPowerOffRequired {
+
+		if p := old.Get(h.Type); p == nil || p.Status != h.Status || p.Reason != h.Reason {
+			out = append(out, interfaceEvent{
+				warning: true,
+				reason:  NetworkInterfacePowerOffRequiredEventReason,
+				message: h.Message,
+			})
+		}
+	}
+
+	return out
 }
 
 // guestNICReports indexes the per-NIC guest information VMware Tools
@@ -1452,10 +1553,16 @@ func updateSpecFirstNetworkStatus(
 	vm *vmopv1.VirtualMachine,
 	moVM mo.VirtualMachine,
 	extraConfig map[string]string,
-	info *network.Info) {
+	info *network.Info,
+	opts specFirstOptions) {
 
 	reports := newGuestNICReports(moVM)
-	st := buildSpecFirstInterfaceStatuses(vm, info, reports)
+	st := buildSpecFirstInterfaceStatuses(vm, info, reports, opts)
+	if opts.emit != nil {
+		for _, e := range st.events {
+			opts.emit(e)
+		}
+	}
 
 	var ipStackStatuses []vmopv1.VirtualMachineNetworkIPStackStatus
 	if gi := moVM.Guest; gi != nil && reports.poweredOn && reports.toolsRunning && !st.invalidated {
@@ -1495,6 +1602,28 @@ func updateSpecFirstNetworkStatus(
 	vm.Status.Network.Interfaces = st.interfaces
 
 	markGuestNetworkConfigSynced(vm, primaryIP4, primaryIP6, rejectedIP4, rejectedIP6)
+}
+
+// SeedNetworkInterfaceStatus sets status.network.interfaces of a VM that
+// does not exist in vSphere yet to one entry per desired interface, in spec
+// order, from info, an observation made without a vSphere VM. Each entry has
+// the interface's ProviderReady condition and reports that no adapter is
+// present yet, so a pending provider resource is visible before the VM is
+// created, including when creation waits for it. The other fields of
+// status.network are preserved. It is used only with
+// network.Policy.InterfaceStatus.
+func SeedNetworkInterfaceStatus(vm *vmopv1.VirtualMachine, info *network.Info) {
+	st := buildSpecFirstInterfaceStatuses(vm, info, guestNICReports{}, specFirstOptions{})
+	if len(st.interfaces) == 0 {
+		if vm.Status.Network != nil {
+			vm.Status.Network.Interfaces = nil
+		}
+		return
+	}
+	if vm.Status.Network == nil {
+		vm.Status.Network = &vmopv1.VirtualMachineNetworkStatus{}
+	}
+	vm.Status.Network.Interfaces = st.interfaces
 }
 
 // markGuestNetworkConfigSynced sets VirtualMachineGuestNetworkConfigSynced
@@ -1586,7 +1715,9 @@ func (r guestNICReports) verdict(
 	switch len(records) {
 	case 0:
 		return unknown(vmopv1.VirtualMachineNetworkInterfaceNotReportedReason,
-			"VMware Tools has not reported guest information for adapter %d", a.Key)
+			"VMware Tools has not reported guest information for adapter %d."+
+				" The guest may still need to configure it; its intended settings"+
+				" are in status.network.config once they are resolved", a.Key)
 	case 1:
 	default:
 		return unknown(NetworkInterfaceGuestReportAmbiguousReason,
@@ -1622,20 +1753,26 @@ func normalizeMAC(mac string) string {
 }
 
 // buildSpecFirstInterfaceStatuses assembles the interface status entries
-// from the desired interfaces, the observed hardware in info, and the
-// validated guest reports. Conditions keep their last transition time from
-// the VM's current status entry of the same name when their status, reason,
-// and message are unchanged.
+// from the desired interfaces, the observed hardware in info, the planner's
+// proposed actions, and the validated guest reports. Conditions keep their
+// last transition time from the VM's current status entry for the same
+// interface name, or for an unnamed entry the same device key, when their
+// status is unchanged.
 func buildSpecFirstInterfaceStatuses(
 	vm *vmopv1.VirtualMachine,
 	info *network.Info,
-	reports guestNICReports) specFirstNetworkStatus {
+	reports guestNICReports,
+	opts specFirstOptions) specFirstNetworkStatus {
 
 	prevConditions := map[string][]metav1.Condition{}
+	prevAdapterConditions := map[int32][]metav1.Condition{}
 	if vm.Status.Network != nil {
 		for _, s := range vm.Status.Network.Interfaces {
-			if s.Name != "" {
+			switch {
+			case s.Name != "":
 				prevConditions[s.Name] = s.Conditions
+			case s.DeviceKey != 0:
+				prevAdapterConditions[s.DeviceKey] = s.Conditions
 			}
 		}
 	}
@@ -1661,7 +1798,7 @@ func buildSpecFirstInterfaceStatuses(
 
 	claimed := map[int32]struct{}{}
 	for _, iface := range info.Interfaces {
-		s, a, ok := desiredInterfaceStatus(iface, adapters, reports.poweredOn)
+		s, a, ok := desiredInterfaceStatus(iface, adapters, reports.poweredOn, opts.unitNumbers)
 
 		var guest guestVerdict
 		if ok {
@@ -1684,6 +1821,9 @@ func buildSpecFirstInterfaceStatuses(
 
 		provider := providerReadyCondition(iface)
 		hardware := hardwareReadyCondition(iface, a, ok)
+		if action, ok := interfaceAction(opts.actions, iface.Spec.Name); ok {
+			hardware = powerOffRequiredCondition(hardware, action)
+		}
 		s.Conditions = interfaceConditions(
 			prevConditions[s.Name],
 			vm.Generation,
@@ -1691,6 +1831,9 @@ func buildSpecFirstInterfaceStatuses(
 			provider,
 			hardware,
 			guest.condition)
+		st.events = append(st.events, transitionEvents(
+			fmt.Sprintf("Network interface %q", s.Name),
+			prevConditions[s.Name], s.Conditions)...)
 
 		st.interfaces = append(st.interfaces, s)
 	}
@@ -1710,7 +1853,16 @@ func buildSpecFirstInterfaceStatuses(
 	})
 	for _, a := range unclaimed {
 		var s vmopv1.VirtualMachineNetworkInterfaceStatus
-		overlayHardware(&s, a, reports.poweredOn)
+		overlayHardware(&s, a, reports.poweredOn, opts.unitNumbers)
+		if action, ok := adapterAction(opts.actions, a.Key); ok {
+			s.Conditions = interfaceConditions(
+				prevAdapterConditions[a.Key],
+				vm.Generation,
+				retiringHardwareCondition(a, info.RetiringInterface[a.Key], action))
+			st.events = append(st.events, transitionEvents(
+				fmt.Sprintf("Adapter %d", a.Key),
+				prevAdapterConditions[a.Key], s.Conditions)...)
+		}
 		if v := reports.verdict(a, false); v.report != nil {
 			overlayGuestReport(&s, v.report)
 			st.reported++
@@ -1755,7 +1907,7 @@ func unobservedInterfaceStatus(
 func desiredInterfaceStatus(
 	iface network.InterfaceState,
 	adapters map[int32]network.ObservedAdapter,
-	poweredOn bool) (vmopv1.VirtualMachineNetworkInterfaceStatus, network.ObservedAdapter, bool) {
+	poweredOn, unitNumbers bool) (vmopv1.VirtualMachineNetworkInterfaceStatus, network.ObservedAdapter, bool) {
 
 	s := vmopv1.VirtualMachineNetworkInterfaceStatus{
 		Name: iface.Spec.Name,
@@ -1769,19 +1921,21 @@ func desiredInterfaceStatus(
 		return s, network.ObservedAdapter{}, false
 	}
 
-	overlayHardware(&s, a, poweredOn)
+	overlayHardware(&s, a, poweredOn, unitNumbers)
 	return s, a, true
 }
 
 // overlayHardware fills the observed hardware fields of s from adapter a. The
-// runtime connection state is set only while the VM is powered on.
+// runtime connection state is set only while the VM is powered on, and the
+// unit number only when unitNumbers, i.e. the VMNetworkUnitNumbers feature,
+// is true.
 func overlayHardware(
 	s *vmopv1.VirtualMachineNetworkInterfaceStatus,
 	a network.ObservedAdapter,
-	poweredOn bool) {
+	poweredOn, unitNumbers bool) {
 
 	s.DeviceKey = a.Key
-	if a.UnitNumber != nil {
+	if unitNumbers && a.UnitNumber != nil {
 		s.UnitNumber = ptr.To(*a.UnitNumber)
 	}
 
@@ -1835,10 +1989,7 @@ func unmatchedGuestVerdict(iface network.InterfaceState) guestVerdict {
 func providerReadyCondition(iface network.InterfaceState) *metav1.Condition {
 	const t = vmopv1.VirtualMachineNetworkInterfaceConditionProviderReady
 
-	msg := iface.Provider.Message
-	if msg == "" {
-		msg = "The network provider resource is not ready"
-	}
+	msg := providerWaitMessage(iface)
 
 	switch iface.Provider.Phase {
 	case network.ResolutionReady:
@@ -1875,11 +2026,15 @@ func hardwareReadyCondition(
 			"No adapter has been observed for this interface")
 	case iface.AttachmentChange == network.AttachmentChangeReplacement && providerReady:
 		return conditions.FalseCondition(t, network.PlanReasonAttachmentPending,
-			"Adapter %d is not attached to the desired network yet", a.Key)
+			"Adapter %d of %s is not attached to %s yet; it is still on its"+
+				" previous attachment",
+			a.Key, iface.Spec.Name, providerResourceDescription(iface))
 	case iface.AttachmentChange == network.AttachmentChangeReplacement:
 		return conditions.FalseCondition(t, network.PlanReasonReplacementPending,
-			"Adapter %d remains on its previous attachment while the desired"+
-				" network is pending", a.Key)
+			"Adapter %d of %s remains on its previous attachment while %s is"+
+				" not ready. Once it is ready, the adapter is moved to it;"+
+				" restore the previous network in the spec to cancel",
+			a.Key, iface.Spec.Name, providerResourceDescription(iface))
 	case providerReady && a.MAC == "":
 		return conditions.FalseCondition(t, network.ReadinessReasonMACAddressPending,
 			"Adapter %d does not report a MAC address yet", a.Key)
@@ -1918,10 +2073,132 @@ func readyCondition(provider, hardware *metav1.Condition) *metav1.Condition {
 	return conditions.TrueCondition(t)
 }
 
+// providerWaitMessage returns the message of a ProviderReady condition that
+// is not True. It names the interface, the provider resource, and the
+// network, says whether the resource is pending, failed, or could not be
+// read, and ends with the provider's own message, if any.
+func providerWaitMessage(iface network.InterfaceState) string {
+	res := providerResourceDescription(iface)
+
+	var b strings.Builder
+	switch iface.Provider.Phase {
+	case network.ResolutionFailed:
+		fmt.Fprintf(&b, "%s cannot use %s, which reports a failure", iface.Spec.Name, res)
+	case network.ResolutionUnknown:
+		fmt.Fprintf(&b, "The state of %s for %s could not be read", res, iface.Spec.Name)
+	case network.ResolutionPending, network.ResolutionReady:
+		fmt.Fprintf(&b, "%s is waiting for %s", iface.Spec.Name, res)
+	}
+	if msg := iface.Provider.Message; msg != "" {
+		b.WriteString(": ")
+		b.WriteString(msg)
+	} else {
+		b.WriteString(". Inspect that resource's status")
+	}
+	return b.String()
+}
+
+// providerResourceDescription names the interface's provider resource and its
+// network, e.g. "NetworkInterface ns/vm-eth1 of network net-b".
+func providerResourceDescription(iface network.InterfaceState) string {
+	var b strings.Builder
+	if ref := iface.Provider.Ref; ref.Name != "" {
+		fmt.Fprintf(&b, "%s %s/%s", network.ProviderResourceKind(ref.Type), ref.Namespace, ref.Name)
+	} else {
+		b.WriteString("its network provider resource")
+	}
+	if n := iface.Spec.Network; n != nil && n.Name != "" {
+		fmt.Fprintf(&b, " of network %s", n.Name)
+	}
+	return b.String()
+}
+
+// powerOffAdvice is the next action for a change that waits for power-off.
+var powerOffAdvice = fmt.Sprintf(
+	"Set spec.powerState to %s, wait for the change to apply, then set it to %s",
+	vmopv1.VirtualMachinePowerStateOff, vmopv1.VirtualMachinePowerStateOn)
+
+// interfaceAction returns the proposed action for the named desired
+// interface.
+func interfaceAction(actions []network.Action, name string) (network.Action, bool) {
+	for _, a := range actions {
+		if a.Interface == name {
+			return a, true
+		}
+	}
+	return network.Action{}, false
+}
+
+// adapterAction returns the proposed action for the adapter with the given
+// key that no desired interface owns.
+func adapterAction(actions []network.Action, key int32) (network.Action, bool) {
+	for _, a := range actions {
+		if a.Interface == "" && a.Adapter == key {
+			return a, true
+		}
+	}
+	return network.Action{}, false
+}
+
+// powerOffRequiredCondition returns the HardwareReady condition of a desired
+// interface whose proposed action is a hardware change the planner defers
+// until the VM is powered off. Otherwise, it returns hardware unchanged.
+func powerOffRequiredCondition(
+	hardware *metav1.Condition,
+	action network.Action) *metav1.Condition {
+
+	if action.Kind != network.ActionDeferred || action.Reason != network.PlanReasonPowerOffRequired {
+		return hardware
+	}
+	return conditions.FalseCondition(
+		vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+		network.PlanReasonPowerOffRequired,
+		"%s. %s", capitalize(action.Message), powerOffAdvice)
+}
+
+// retiringHardwareCondition returns the HardwareReady condition of an
+// adapter that no desired interface owns and that the planner removes, now
+// or once the VM is powered off. name is the interface the adapter belonged
+// to, if known. Such an entry has no other condition: it is not a desired
+// interface, so it is not given ProviderReady, Ready, or GuestInfoValid.
+func retiringHardwareCondition(
+	a network.ObservedAdapter,
+	name string,
+	action network.Action) *metav1.Condition {
+
+	const t = vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Adapter %d", a.Key)
+	if a.UnitNumber != nil {
+		fmt.Fprintf(&b, " at unit number %d", *a.UnitNumber)
+	}
+	if name != "" {
+		fmt.Fprintf(&b, " belonged to network interface %q, which is no longer in the spec", name)
+	} else {
+		b.WriteString(" is not owned by any network interface")
+	}
+
+	if action.Kind == network.ActionDeferred && action.Reason == network.PlanReasonPowerOffRequired {
+		return conditions.FalseCondition(t, network.PlanReasonPowerOffRequired,
+			"%s; it is removed once the VM is powered off. %s", b.String(), powerOffAdvice)
+	}
+	return conditions.FalseCondition(t, network.PlanReasonRemovalPending,
+		"%s; it is being removed", b.String())
+}
+
+// capitalize returns s with its first letter in upper case.
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
 // interfaceConditions returns the desired conditions, sorted with Ready
 // first, with observedGeneration set to generation. A condition keeps the
 // last transition time of the condition of the same type in prev when its
-// status, reason, and message are unchanged.
+// status is unchanged, even when its reason or message changed.
 func interfaceConditions(
 	prev []metav1.Condition,
 	generation int64,
@@ -1931,9 +2208,7 @@ func interfaceConditions(
 	var out conditions.Conditions
 	for _, c := range desired {
 		c.ObservedGeneration = generation
-		if p := old.Get(c.Type); p != nil &&
-			p.Status == c.Status && p.Reason == c.Reason && p.Message == c.Message {
-
+		if p := old.Get(c.Type); p != nil && p.Status == c.Status {
 			c.LastTransitionTime = p.LastTransitionTime
 		}
 		out = out.Set(c)

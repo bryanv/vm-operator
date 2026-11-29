@@ -18,6 +18,7 @@ import (
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	vmopv1sysprep "github.com/vmware-tanzu/vm-operator/api/v1alpha6/sysprep"
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
+	pkgconst "github.com/vmware-tanzu/vm-operator/pkg/constants"
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/constants"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/internal"
@@ -314,6 +315,30 @@ var _ = Describe("DoBootstrap", func() {
 		bsArgs = vmlifecycle.BootstrapArgs{}
 	})
 
+	// powerOnCase pins spec 020 G15: a network change applied live to a running
+	// VM never customizes its guest, because the LinuxPrep and Sysprep engines
+	// return no customization spec unless the VM is powering on.
+	powerOnCase := func() {
+		const hashKey = pkgconst.BootstrapHashCustomSpecAnnotationKey
+
+		When("Spec 020 T031: the VM is already powered on with live changes on", func() {
+			BeforeEach(func() {
+				vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+				vmCtx.VM.Spec.PowerState = vmopv1.VirtualMachinePowerStateOn
+				vmCtx.VM.Annotations = map[string]string{hashKey: "previous-hash"}
+				vmCtx.Context = network.WithPolicyOverride(vmCtx.Context, func(p *network.Policy) {
+					p.LiveChanges = true
+				})
+				bsArgs.HostName = "changed-host-name"
+			})
+
+			It("Spec 020 T031: does not customize or change the customize hash", func() {
+				Expect(bsErr).ToNot(HaveOccurred())
+				Expect(vmCtx.VM.Annotations).To(HaveKeyWithValue(hashKey, "previous-hash"))
+			})
+		})
+	}
+
 	Context("CloudInit", func() {
 		BeforeEach(func() {
 			vmCtx.VM.Spec.Bootstrap = &vmopv1.VirtualMachineBootstrapSpec{
@@ -348,6 +373,8 @@ var _ = Describe("DoBootstrap", func() {
 				Expect(bsErr).ToNot(HaveOccurred())
 			})
 		})
+
+		powerOnCase()
 
 		It("Customizes", func() {
 			Expect(bsErr).To(MatchError(vmlifecycle.ErrBootstrapCustomize))
@@ -394,6 +421,8 @@ var _ = Describe("DoBootstrap", func() {
 				Expect(bsErr).ToNot(HaveOccurred())
 			})
 		})
+
+		powerOnCase()
 
 		It("Customizes", func() {
 			Expect(bsErr).To(MatchError(vmlifecycle.ErrBootstrapCustomize))

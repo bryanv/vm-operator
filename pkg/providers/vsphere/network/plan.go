@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
+	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
 )
 
@@ -223,6 +225,51 @@ type PlanInput struct {
 	// keyed by interface name. See EthernetCardBackings. A Ready interface
 	// without one cannot be added or edited.
 	CardBackings map[string]vimtypes.BaseVirtualDeviceBackingInfo
+
+	// DesiredPowerState is the VM's spec.powerState. While the VM is powered
+	// on, a requested power-off or suspend defers every live change, so the
+	// change cannot postpone the transition.
+	DesiredPowerState vmopv1.VirtualMachinePowerState
+
+	// ProviderType is the configured network provider type of the
+	// Supervisor. Live changes are applied only when it and every desired
+	// interface's provider are VDS, the only provider validated live so far
+	// (research R1, R5, R14).
+	ProviderType pkgcfg.NetworkProviderType
+
+	// Eligibility returns the VM's live-change Eligibility. It is called at
+	// most once per plan, and only when Policy.LiveChanges is true and the
+	// plan has a change that could be applied while the VM is powered on. A
+	// nil Eligibility makes every live change unsupported.
+	Eligibility func() Eligibility
+}
+
+// NewPlanInput returns the PlanInput for a pass over vm and moVM, with the
+// policy, power states, and features of the pass and the Eligibility of st.
+// ApplyChanges is true and CardBackings is nil; callers that dispatch device
+// changes set the backings. Every caller uses it, so status and the planner
+// decide with the same inputs.
+func NewPlanInput(
+	ctx context.Context,
+	st *ReconcileState,
+	vm *vmopv1.VirtualMachine,
+	moVM mo.VirtualMachine) PlanInput {
+
+	features := pkgcfg.FromContext(ctx).Features
+	in := PlanInput{
+		Policy:            PolicyFromContext(ctx),
+		PowerState:        moVM.Runtime.PowerState,
+		DesiredPowerState: vm.Spec.PowerState,
+		ApplyChanges:      true,
+		MutableNetworks:   features.MutableNetworks,
+		UnitNumbers:       features.VMNetworkUnitNumbers,
+		ProviderType:      pkgcfg.FromContext(ctx).NetworkProviderType,
+	}
+	if st != nil {
+		in.Policy = st.Policy
+		in.Eligibility = st.Eligibility
+	}
+	return in
 }
 
 // EthernetCardBackings resolves the ethernet card backing of every Ready
@@ -286,10 +333,31 @@ func ProposedActions(info *Info, in PlanInput) []Action {
 			actions = append(actions, action)
 		}
 	}
+	eligibility := memoizedEligibility(in.Eligibility)
 	for i := range actions {
-		actions[i] = deferIfBlocked(actions[i], in)
+		actions[i] = deferIfBlocked(info, actions[i], in, eligibility)
 	}
 	return actions
+}
+
+// memoizedEligibility returns a function that calls fn at most once. A nil
+// fn yields an Eligibility whose every verdict is unsupported.
+func memoizedEligibility(fn func() Eligibility) func() Eligibility {
+	var (
+		done bool
+		e    Eligibility
+	)
+	return func() Eligibility {
+		if !done {
+			if fn != nil {
+				e = fn()
+			} else {
+				e = UnknownEligibility(errNoEligibilityResolver)
+			}
+			done = true
+		}
+		return e
+	}
 }
 
 // BuildPlan plans the network hardware changes for an observation. It is a
@@ -525,16 +593,23 @@ func decideAdapter(info *Info, a ObservedAdapter) (Action, bool) {
 
 // deferIfBlocked defers an action whose hardware change cannot be applied on
 // this pass.
-func deferIfBlocked(action Action, in PlanInput) Action {
+func deferIfBlocked(
+	info *Info,
+	action Action,
+	in PlanInput,
+	eligibility func() Eligibility) Action {
+
 	if !action.changes() {
 		return action
 	}
 
 	switch in.PowerState {
 	case vimtypes.VirtualMachinePowerStatePoweredOff:
-	case vimtypes.VirtualMachinePowerStatePoweredOn, vimtypes.VirtualMachinePowerStateSuspended:
-		// TODO(T031): With Policy.LiveChanges, defer only the live actions
-		// that are not eligible, and keep the VPC restore Edit (T026) live.
+	case vimtypes.VirtualMachinePowerStatePoweredOn:
+		if d, ok := deferLive(info, action, in, eligibility); ok {
+			return d
+		}
+	case vimtypes.VirtualMachinePowerStateSuspended:
 		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
 			"%s requires the VM to be powered off", action.Message))
 	default:
@@ -559,6 +634,123 @@ func deferIfBlocked(action Action, in PlanInput) Action {
 	}
 
 	return action
+}
+
+// deferLive returns the deferred action and true when action, a hardware
+// change of a powered-on VM, cannot be applied live on this pass:
+//
+//   - Without Policy.LiveChanges, every change waits for power-off, as
+//     before network hot plug.
+//   - When spec.powerState requests power-off or suspend, every change waits,
+//     so it cannot postpone the transition.
+//   - An Add needs the destination card type to be hot-addable, and a Remove
+//     needs the observed card type to be hot-removable, both on a guest that
+//     supports PCI hot plug (Eligibility). An unknown answer is unsupported.
+//   - Edit, Disconnect, and Replace wait for power-off until T033 validates
+//     them live.
+//   - Only VDS networks and non-SR-IOV adapters are validated live (research
+//     R1, R5, R14; T005 and T006 remain open for NSX-T, VPC, and SR-IOV), so
+//     an Add or Remove waits for power-off unless the configured provider
+//     and every desired interface's provider are VDS, and an SR-IOV adapter
+//     is never added or removed live. SR-IOV adapters also report
+//     plugAndPlay=false, but hotRemoveSupported=true.
+//
+// A numbered Add never targets an occupied unit number: MatchInterfaces
+// claims the adapter at an interface's unit number before any other pass, so
+// an Add is planned only when no adapter is there. This matters live, where
+// research R5 found that a Remove+Add whose Add targets an occupied unit
+// fails on the host after the old card is removed.
+func deferLive(
+	info *Info,
+	action Action,
+	in PlanInput,
+	eligibility func() Eligibility) (Action, bool) {
+
+	if !in.Policy.LiveChanges {
+		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+			"%s requires the VM to be powered off", action.Message)), true
+	}
+	if d := in.DesiredPowerState; d != "" && d != vmopv1.VirtualMachinePowerStateOn {
+		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+			"%s is applied once the requested power state %s is reached and the VM is powered off",
+			action.Message, in.DesiredPowerState)), true
+	}
+
+	if v := liveValidated(info, action, in); !v.Supported {
+		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+			"%s requires the VM to be powered off because %s", action.Message, v.Message)), true
+	}
+
+	var v Verdict
+	switch action.Kind {
+	case ActionAdd:
+		var iface InterfaceState
+		for _, i := range info.Interfaces {
+			if i.Spec.Name == action.Interface {
+				iface = i
+				break
+			}
+		}
+		v = eligibility().HotAdd(addDeviceTypeName(iface))
+	case ActionRemove:
+		var dev vimtypes.BaseVirtualDevice
+		for _, a := range info.Adapters {
+			if a.Key == action.Adapter {
+				dev = a.device
+				break
+			}
+		}
+		if dev == nil {
+			v = unsupported("adapter %d is not observed", action.Adapter)
+		} else {
+			v = eligibility().HotRemove(DeviceTypeName(dev))
+		}
+	case ActionEdit, ActionDisconnect, ActionReplace:
+		// TODO(T033): Apply the combinations T005 validated live.
+		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+			"%s requires the VM to be powered off", action.Message)), true
+	case ActionNoOp, ActionDeferred:
+		return action, false
+	}
+
+	if !v.Supported {
+		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+			"%s requires the VM to be powered off because %s", action.Message, v.Message)), true
+	}
+	return action, false
+}
+
+// liveValidated reports whether action is a change of a kind that has been
+// validated live: on VDS networks and not on an SR-IOV adapter.
+func liveValidated(info *Info, action Action, in PlanInput) Verdict {
+	vds := func(t pkgcfg.NetworkProviderType) bool {
+		switch t {
+		case pkgcfg.NetworkProviderTypeVDS, pkgcfg.NetworkProviderTypeNamed:
+			return true
+		case pkgcfg.NetworkProviderTypeNSXT, pkgcfg.NetworkProviderTypeVPC:
+		}
+		return false
+	}
+	if !vds(in.ProviderType) {
+		return unsupported("live network changes are supported only with vSphere Distributed Switch networking")
+	}
+	for _, iface := range info.Interfaces {
+		if t := iface.Provider.Ref.Type; t != "" && !vds(t) {
+			return unsupported(
+				"live network changes are supported only when every interface uses vSphere Distributed Switch networking")
+		}
+	}
+	if action.Kind == ActionRemove {
+		for _, a := range info.Adapters {
+			if a.Key == action.Adapter {
+				if _, ok := a.device.(*vimtypes.VirtualSriovEthernetCard); ok {
+					return unsupported("SR-IOV adapters cannot be removed live")
+				}
+				break
+			}
+		}
+	}
+	return Verdict{Supported: true}
 }
 
 func deferred(action Action, reason, message string) Action {

@@ -600,6 +600,11 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 
 			eth1 := *vm.Spec.Network.Interfaces[0].DeepCopy()
 			eth1.Name = "eth1"
+			// The copy carries eth0's MAC address and the unit number the
+			// schema-upgrade backfill recorded, which admission would reject
+			// as duplicates. Let vSphere and admission assign them.
+			eth1.MACAddr = ""
+			eth1.UnitNumber = nil
 			vm.Spec.Network.Interfaces = append(vm.Spec.Network.Interfaces, eth1)
 			g.Expect(svClusterClient.Update(ctx, vm)).To(Succeed())
 		}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out updating VirtualMachine %s to add second network interface", vmName)

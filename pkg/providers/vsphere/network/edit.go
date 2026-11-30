@@ -115,12 +115,12 @@ type AttachmentEditInput struct {
 //
 // Every input is validated before the copy is made, so on error c is
 // unchanged unless another contributor already edits the adapter. A change
-// that needs to clear a field, i.e. an external ID with a Clear intent while
-// the adapter has one, or a subnet ID on an adapter whose backing changes,
-// returns an error wrapping ErrClearUnsupported. A change of the effective
-// MAC address while the VM is powered on returns ErrLiveMACChange: research
-// GV found that the guest is not notified of it, so it is applied powered off
-// or by replacing the adapter.
+// that needs to clear the external ID, i.e. a Clear intent while the adapter
+// has one, returns an error wrapping ErrClearUnsupported. When the backing
+// changes, the adapter's subnet ID is omitted, which resets it. A change of
+// the effective MAC address while the VM is powered on returns
+// ErrLiveMACChange: research GV found that the guest is not notified of it,
+// so it is applied powered off or by replacing the adapter.
 func BuildAttachmentEdit(
 	c *DeviceChanges,
 	observed ObservedAdapter,
@@ -144,6 +144,16 @@ func BuildAttachmentEdit(
 
 	if !e.sameBacking {
 		ethCard.Backing = in.Backing
+
+		// A subnet ID belongs to the previous backing and must not be
+		// transplanted onto the new one. It cannot be cleared on the wire,
+		// but omitting it on a backing change is the valid reset: vCenter
+		// never reads it back on a VDS adapter (research R10), and on an
+		// NSX VPC adapter, which reads it back, the omitted ID takes the new
+		// portgroup's while restating the old one fails (research, VPC
+		// testbed). NSX-T (NCP) was not validated; usesAttachmentEdit
+		// never plans an attachment Edit for it.
+		ethCard.SubnetId = ""
 	}
 
 	if e.externalID != nil {
@@ -233,15 +243,6 @@ func validateAttachmentEdit(
 	}
 
 	e := attachmentEdit{sameBacking: backingUnchanged(*target, observed)}
-
-	// A subnet ID belongs to the previous attachment and must not be
-	// transplanted onto a new one, but it cannot be cleared on the wire.
-	// vCenter never reads it back on a VDS adapter (research R10), so this
-	// applies only where the adapter reports one.
-	if !e.sameBacking && have.SubnetId != "" {
-		return attachmentEdit{}, fmt.Errorf("cannot edit device %d: its subnet ID %q must be cleared: %w",
-			observed.Key, have.SubnetId, ErrClearUnsupported)
-	}
 
 	if e.externalID, err = externalIDEdit(observed.Key, target.ExternalID, have.ExternalId); err != nil {
 		return attachmentEdit{}, err

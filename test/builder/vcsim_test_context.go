@@ -492,6 +492,9 @@ func (c *TestContextForVCSim) CreateWorkloadNamespace() WorkloadNamespaceInfo {
 
 	nsFolder, err := c.folder.CreateFolder(c, ns.Name)
 	Expect(err).ToNot(HaveOccurred())
+	if nsFolder == nil {
+		Fail(fmt.Sprintf("nil folder returned for namespace %q", ns.Name))
+	}
 
 	for _, azName := range c.ZoneNames {
 		nsInfo := topologyv1.NamespaceInfo{
@@ -508,9 +511,15 @@ func (c *TestContextForVCSim) CreateWorkloadNamespace() WorkloadNamespaceInfo {
 		for _, ccr := range c.azCCRs[azName] {
 			rp, err := ccr.ResourcePool(c)
 			Expect(err).ToNot(HaveOccurred())
+			if rp == nil {
+				Fail(fmt.Sprintf("nil resource pool returned for zone %q", azName))
+			}
 
 			nsRP, err := rp.Create(c, ns.Name, vimtypes.DefaultResourceConfigSpec())
 			Expect(err).ToNot(HaveOccurred())
+			if nsRP == nil {
+				Fail(fmt.Sprintf("nil namespace resource pool returned for zone %q", azName))
+			}
 
 			nsRPs = append(nsRPs, nsRP)
 			clusterMoIDs = append(clusterMoIDs, ccr.Reference().Value)
@@ -706,6 +715,9 @@ func (c *TestContextForVCSim) setupVCSim(config VCSimTestConfig) {
 
 	vcClient, err := govmomi.NewClient(c, c.server.URL, true)
 	Expect(err).ToNot(HaveOccurred())
+	if vcClient == nil {
+		Fail("nil vCenter client returned for the vCSim server")
+	}
 	c.VCClient = vcClient
 
 	c.RestClient = rest.NewClient(c.VCClient.Client)
@@ -715,15 +727,24 @@ func (c *TestContextForVCSim) setupVCSim(config VCSimTestConfig) {
 
 	dc, err := c.Finder.DefaultDatacenter(c)
 	Expect(err).ToNot(HaveOccurred())
+	if dc == nil {
+		Fail("nil default datacenter returned by the vCSim finder")
+	}
 	c.Datacenter = dc
 	c.Finder.SetDatacenter(dc)
 
 	folder, err := c.Finder.DefaultFolder(c)
 	Expect(err).ToNot(HaveOccurred())
+	if folder == nil {
+		Fail("nil default folder returned by the vCSim finder")
+	}
 	c.folder = folder
 
 	datastore, err := c.Finder.Datastore(c, "LocalDS_0")
 	Expect(err).ToNot(HaveOccurred())
+	if datastore == nil {
+		Fail(`nil datastore "LocalDS_0" returned by the vCSim finder`)
+	}
 	c.Datastore = datastore
 
 	if config.WithInstanceStorage {
@@ -759,6 +780,9 @@ func (c *TestContextForVCSim) setupVCSim(config VCSimTestConfig) {
 			var err error
 			network.Backing, err = c.Finder.Network(c, fmt.Sprintf("DC0_DVPG%d", i))
 			Expect(err).ToNot(HaveOccurred())
+			if network.Backing == nil {
+				Fail(fmt.Sprintf("nil network returned for DC0_DVPG%d", i))
+			}
 		}
 
 		switch cfg.Provider {
@@ -802,10 +826,15 @@ func (c *TestContextForVCSim) setupVCSim(config VCSimTestConfig) {
 func (c *TestContextForVCSim) createStandardPortGroup(name string) object.NetworkReference {
 	hosts, err := c.Finder.HostSystemList(c, "*")
 	Expect(err).ToNot(HaveOccurred())
-	Expect(hosts).ToNot(BeEmpty())
+	if len(hosts) == 0 {
+		Fail(fmt.Sprintf("no hosts found to attach the %q standard port group to", name))
+	}
 
 	netSys, err := hosts[0].ConfigManager().NetworkSystem(c)
 	Expect(err).ToNot(HaveOccurred())
+	if netSys == nil {
+		Fail(fmt.Sprintf("nil network system returned for the first host when creating the %q standard port group", name))
+	}
 
 	Expect(netSys.AddPortGroup(c, vimtypes.HostPortGroupSpec{
 		Name:        name,
@@ -814,6 +843,9 @@ func (c *TestContextForVCSim) createStandardPortGroup(name string) object.Networ
 
 	networkRef, err := c.Finder.Network(c, name)
 	Expect(err).ToNot(HaveOccurred())
+	if networkRef == nil {
+		Fail(fmt.Sprintf("nil network returned for the %q standard port group", name))
+	}
 	return networkRef
 }
 
@@ -844,7 +876,9 @@ func (c *TestContextForVCSim) setupContentLibrary(config VCSimTestConfig) {
 	Expect(localLibID).ToNot(BeEmpty())
 	localLib, err := libMgr.GetLibraryByID(c, localLibID)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(localLib).ToNot(BeNil())
+	if localLib == nil {
+		Fail(fmt.Sprintf("nil library returned for ID %q", localLibID))
+	}
 
 	c.LocalContentLibraryID = localLibID
 
@@ -875,6 +909,9 @@ func (c *TestContextForVCSim) setupContentLibrary(config VCSimTestConfig) {
 	{
 		li, err := libMgr.GetLibraryItem(c, localLibItemOVA1ID)
 		Expect(err).ToNot(HaveOccurred())
+		if li == nil {
+			Fail(fmt.Sprintf("nil library item returned for ID %q", localLibItemOVA1ID))
+		}
 		Expect(li.Cached).To(BeTrue())
 		Expect(li.ContentVersion).ToNot(BeEmpty())
 	}
@@ -905,6 +942,9 @@ func (c *TestContextForVCSim) setupContentLibrary(config VCSimTestConfig) {
 	{
 		li, err := libMgr.GetLibraryItem(c, localLibItemOVA2ID)
 		Expect(err).ToNot(HaveOccurred())
+		if li == nil {
+			Fail(fmt.Sprintf("nil library item returned for ID %q", localLibItemOVA2ID))
+		}
 		Expect(li.Cached).To(BeTrue())
 		Expect(li.ContentVersion).ToNot(BeEmpty())
 	}
@@ -1258,12 +1298,21 @@ func (c *TestContextForVCSim) ContentLibraryItemTemplate(srcVMName, templateName
 
 	vm, err := c.Finder.VirtualMachine(c, srcVMName)
 	Expect(err).ToNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("nil virtual machine returned for %q", srcVMName))
+	}
 
 	folder, err := c.Finder.DefaultFolder(c)
 	Expect(err).ToNot(HaveOccurred())
+	if folder == nil {
+		Fail("nil default folder returned by the vCSim finder")
+	}
 
 	rp, err := vm.ResourcePool(c)
 	Expect(err).ToNot(HaveOccurred())
+	if rp == nil {
+		Fail(fmt.Sprintf("nil resource pool returned for virtual machine %q", srcVMName))
+	}
 
 	spec := vcenter.Template{
 		Name:     templateName,
@@ -1488,6 +1537,9 @@ func (c *TestContextForVCSim) setupK8sConfig(config VCSimTestConfig) {
 func (c *TestContextForVCSim) setupAZs() {
 	ccrs, err := c.Finder.ClusterComputeResourceList(c, "*")
 	Expect(err).ToNot(HaveOccurred())
+	if ccrs == nil {
+		Fail("nil cluster compute resource list returned by the vCSim finder")
+	}
 	Expect(ccrs).To(HaveLen(c.ZoneCount * c.ClustersPerZone))
 	c.azCCRs = map[string][]*object.ClusterComputeResource{}
 
@@ -1549,14 +1601,19 @@ func (c *TestContextForVCSim) GetFirstZoneName() string {
 }
 
 func (c *TestContextForVCSim) GetFirstClusterFromFirstZone() *object.ClusterComputeResource {
-	ccrs := c.GetAZClusterComputes(c.GetFirstZoneName())
-	Expect(ccrs).ToNot(BeEmpty())
+	azName := c.GetFirstZoneName()
+	ccrs := c.GetAZClusterComputes(azName)
+	if len(ccrs) == 0 {
+		Fail(fmt.Sprintf("no cluster compute resources registered for zone %q", azName))
+	}
 	return ccrs[0]
 }
 
 func (c *TestContextForVCSim) GetAZClusterComputes(azName string) []*object.ClusterComputeResource {
 	ccrs, ok := c.azCCRs[azName]
-	Expect(ok).To(BeTrue())
+	if !ok {
+		Fail(fmt.Sprintf("no cluster compute resources registered for zone %q", azName))
+	}
 	return ccrs
 }
 
@@ -1638,12 +1695,17 @@ func (c *TestContextForVCSim) GetResourcePoolForNamespace(namespace, azName, chi
 
 	rp, err := ccr.ResourcePool(c)
 	Expect(err).ToNot(HaveOccurred())
+	if rp == nil {
+		Fail(fmt.Sprintf("nil resource pool returned for zone %q", azName))
+	}
 
 	// Make trip through the Finder to populate InventoryPath.
 	objRef, err := c.Finder.ObjectReference(c, rp.Reference())
 	Expect(err).ToNot(HaveOccurred())
 	rp, ok := objRef.(*object.ResourcePool)
-	Expect(ok).To(BeTrue())
+	if !ok {
+		Fail(fmt.Sprintf("unexpected type %T returned by the vCSim finder for a resource pool", objRef))
+	}
 
 	nsRP, err := c.Finder.ResourcePool(c, path.Join(rp.InventoryPath, namespace, childName))
 	Expect(err).ToNot(HaveOccurred())
@@ -1675,14 +1737,18 @@ func (c *TestContextForVCSim) setupTags() {
 
 	category, err := mgr.GetCategory(ctx, categoryID)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(category).ToNot(BeNil())
+	if category == nil {
+		Fail(fmt.Sprintf("nil category returned for ID %q", categoryID))
+	}
 	Expect(category.Name).To(Equal(categorySpec.Name))
 	Expect(category.Description).To(Equal(categorySpec.Description))
 	Expect(category.AssociableTypes).To(Equal(categorySpec.AssociableTypes))
 
 	tag, err := mgr.GetTag(ctx, tagID)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(tag).ToNot(BeNil())
+	if tag == nil {
+		Fail(fmt.Sprintf("nil tag returned for ID %q", tagID))
+	}
 	Expect(tag.Name).To(Equal(tagSpec.Name))
 	Expect(tag.Description).To(Equal(tagSpec.Description))
 	Expect(tag.CategoryID).To(Equal(tagSpec.CategoryID))
@@ -1698,6 +1764,9 @@ func generatePrivateKey() *rsa.PrivateKey {
 	// Based on https://golang.org/src/crypto/tls/generate_cert.go
 	privateKey, err := rsa.GenerateKey(reader, bitSize)
 	Expect(err).ToNot(HaveOccurred())
+	if privateKey == nil {
+		Fail("nil private key returned by rsa.GenerateKey")
+	}
 	return privateKey
 }
 

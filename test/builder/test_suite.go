@@ -674,13 +674,22 @@ func parseWebhookConfig(path string) (
 
 	// READ the validating webhook file.
 	yamlIn, err := os.ReadFile(filepath.Clean(path))
-	Expect(err).ShouldNot(HaveOccurred())
-	Expect(yamlIn).ShouldNot(BeEmpty())
+	if err != nil {
+		Fail(fmt.Sprintf("failed to read webhook config %q: %v", path, err))
+	}
+	if len(yamlIn) == 0 {
+		Fail(fmt.Sprintf("webhook config %q is empty", path))
+	}
 
 	// Assumes mutating and then validating are present.
 	sep := len([]byte(separator))
 	i := bytes.Index(yamlIn, []byte(separator))
 	j := bytes.LastIndex(yamlIn, []byte(separator))
+	if i < 0 || j <= i+sep {
+		Fail(fmt.Sprintf(
+			"webhook config %q is not separated by %q into the mutating and validating manifests",
+			path, separator))
+	}
 	mBytes := yamlIn[i+sep : j]
 	vBytes := yamlIn[j+sep:]
 	Expect(yaml.Unmarshal(mBytes, &mutatingWebhookConfig)).To(Succeed())
@@ -697,8 +706,15 @@ func updateValidatingWebhookConfig(webhookConfig admissionregv1.ValidatingWebhoo
 	//   2. Use the test webhook endpoint
 	for _, webhook := range webhookConfig.Webhooks {
 		if webhook.Name == webhookName {
+			service := webhook.ClientConfig.Service
+			if service == nil {
+				Fail(fmt.Sprintf("webhook %q has no service client config", webhook.Name))
+			}
+			if service.Path == nil {
+				Fail(fmt.Sprintf("webhook %q has no service client config path", webhook.Name))
+			}
 			url := fmt.Sprintf("https://%s%s",
-				net.JoinHostPort(host, strconv.Itoa(port)), *webhook.ClientConfig.Service.Path)
+				net.JoinHostPort(host, strconv.Itoa(port)), *service.Path)
 			webhook.ClientConfig.CABundle = key
 			webhook.ClientConfig.Service = nil
 			webhook.ClientConfig.URL = &url
@@ -719,8 +735,15 @@ func updateMutatingWebhookConfig(webhookConfig admissionregv1.MutatingWebhookCon
 	//   2. Use the test webhook endpoint
 	for _, webhook := range webhookConfig.Webhooks {
 		if webhook.Name == webhookName {
+			service := webhook.ClientConfig.Service
+			if service == nil {
+				Fail(fmt.Sprintf("webhook %q has no service client config", webhook.Name))
+			}
+			if service.Path == nil {
+				Fail(fmt.Sprintf("webhook %q has no service client config path", webhook.Name))
+			}
 			url := fmt.Sprintf("https://%s%s",
-				net.JoinHostPort(host, strconv.Itoa(port)), *webhook.ClientConfig.Service.Path)
+				net.JoinHostPort(host, strconv.Itoa(port)), *service.Path)
 			webhook.ClientConfig.CABundle = key
 			webhook.ClientConfig.Service = nil
 			webhook.ClientConfig.URL = &url

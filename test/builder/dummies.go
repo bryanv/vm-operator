@@ -256,7 +256,13 @@ func DummyWebConsoleRequest(namespace, wcrName, vmName, pubKey string) *vmopv1a1
 }
 
 func WebConsoleRequestKeyPair() (privateKey *rsa.PrivateKey, publicKeyPem string) {
-	privateKey, _ = rsa.GenerateKey(rand.Reader, 2048)
+	var err error
+	privateKey, err = rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		// Fail loudly rather than dereferencing the nil key the call returns
+		// alongside the error.
+		panic(fmt.Errorf("failed to generate web console request key pair: %w", err))
+	}
 	publicKey := privateKey.PublicKey
 	publicKeyPem = string(pem.EncodeToMemory(
 		&pem.Block{

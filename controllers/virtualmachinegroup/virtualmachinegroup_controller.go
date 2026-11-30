@@ -554,15 +554,29 @@ func (r *Reconciler) reconcileMember(
 	op memberPowerOp,
 ) error {
 
+	memberKindAndName := member.Kind + "/" + member.Name
+
 	var obj vmopv1util.VirtualMachineOrGroup
 	switch member.Kind {
 	case vmKind:
 		obj = &vmopv1.VirtualMachine{}
 	case vmgKind:
 		obj = &vmopv1.VirtualMachineGroup{}
+	default:
+		// The object kind is not a supported member type, so there is no
+		// object to fetch and reconcile. Without this guard the nil object
+		// would panic below.
+		err := fmt.Errorf(
+			"unsupported group member kind %q for member %q",
+			member.Kind, memberKindAndName)
+		conditions.MarkError(
+			ms,
+			vmopv1.VirtualMachineGroupMemberConditionGroupLinked,
+			"NotMember",
+			err,
+		)
+		return err
 	}
-
-	memberKindAndName := member.Kind + "/" + member.Name
 
 	if err := r.Get(ctx, client.ObjectKey{
 		Namespace: ctx.VMGroup.Namespace,

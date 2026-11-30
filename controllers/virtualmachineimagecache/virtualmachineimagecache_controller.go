@@ -371,6 +371,22 @@ func (r *reconciler) reconcileLocations(
 
 		conditions := pkgcond.Conditions(status.Conditions)
 
+		// The datacenter map is built from the same location specs that are
+		// iterated here, so the entry is expected to exist. Guard it anyway,
+		// since a missing entry would panic when it is used below.
+		dstDatacenter, ok := dstDatacenters[spec.DatacenterID]
+		if !ok || dstDatacenter == nil {
+			err := fmt.Errorf(
+				"no datacenter %q in the resolved datacenter set",
+				spec.DatacenterID)
+			conditions = conditions.MarkError(
+				vmopv1.ReadyConditionType,
+				conditionReasonFailed,
+				err)
+			status.Conditions = conditions
+			continue
+		}
+
 		// Get the preferred disk format for the datastore.
 		dstDiskFormat := pkgutil.GetPreferredDiskFormat(
 			dstDatastores[spec.DatastoreID].mo.Info.
@@ -396,7 +412,7 @@ func (r *reconciler) reconcileLocations(
 		cachedFiles, err := r.cacheFiles(
 			ctx,
 			vimClient,
-			dstDatacenters[spec.DatacenterID],
+			dstDatacenter,
 			srcDatacenter,
 			dstDatastores[spec.DatastoreID].mo.Name,
 			obj.Name,
@@ -588,10 +604,23 @@ func reconcileLibraryItem(
 
 	logger := pkglog.FromContextOrDefault(ctx)
 
+	// The provider is only created for OVF items, which is the only kind of
+	// item this function handles. Guard it so a nil provider is reported
+	// instead of panicking.
+	if p == nil {
+		return fmt.Errorf("missing content library provider")
+	}
+
 	// Get the content library item to be cached.
 	item, err := p.GetLibraryItemID(ctx, obj.Spec.ProviderID)
 	if err != nil {
 		return fmt.Errorf("failed to get library item: %w", err)
+	}
+
+	// The provider may return a nil item without an error, in which case there
+	// is nothing to sync.
+	if item == nil {
+		return fmt.Errorf("library item %q not found", obj.Spec.ProviderID)
 	}
 
 	// If the item is not cached locally, then issue a sync so content library
@@ -646,6 +675,13 @@ func getSourceFilePathsForOVF(
 	p clprov.Provider,
 	datacenter *object.Datacenter,
 	itemID string) ([]clsutil.SourceFile, error) {
+
+	// The provider is only created for OVF items, which is the only kind of
+	// item this function handles. Guard it so a nil provider is reported
+	// instead of panicking.
+	if p == nil {
+		return nil, fmt.Errorf("missing content library provider")
+	}
 
 	// Get the storage URIs for the library item's files.
 	itemStor, err := p.ListLibraryItemStorage(ctx, itemID)
@@ -769,7 +805,10 @@ func getDatacenters(
 			dc.InventoryPath, err = find.InventoryPath(ctx, vimClient, ref)
 			if err != nil {
 				var f *vimtypes.ManagedObjectNotFound
-				if _, ok := fault.As(err, &f); ok {
+				if _, ok := fault.As(err, &f); ok && f != nil {
+					// fault.As() assigns f via reflection, which static
+					// analysis cannot see, so the nil check above is
+					// defensive only.
 					return nil, fmt.Errorf("invalid datacenter ID: %s", f.Obj.Value)
 				}
 
@@ -829,7 +868,9 @@ func getDatastores(
 		&moList); err != nil {
 
 		var f *vimtypes.ManagedObjectNotFound
-		if _, ok := fault.As(err, &f); ok {
+		if _, ok := fault.As(err, &f); ok && f != nil {
+			// fault.As() assigns f via reflection, which static analysis
+			// cannot see, so the nil check above is defensive only.
 			return nil, fmt.Errorf("invalid datastore ID: %s", f.Obj.Value)
 		}
 

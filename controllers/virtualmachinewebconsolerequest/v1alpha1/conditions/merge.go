@@ -53,18 +53,19 @@ type localizedCondition struct {
 // mergeOptions allows the user to adapt this process to the specific needs by exposing a set of merge strategies.
 func merge(conditions []localizedCondition, targetCondition vmopv1a1.ConditionType, options *mergeOptions) *vmopv1a1.Condition {
 	g := getConditionGroups(conditions)
-	if len(g) == 0 {
+	topGroup := g.TopGroup()
+	if topGroup == nil {
 		return nil
 	}
 
-	if g.TopGroup().status == corev1.ConditionTrue {
+	if topGroup.status == corev1.ConditionTrue {
 		return TrueCondition(targetCondition)
 	}
 
 	targetReason := getReason(g, options)
 	targetMessage := getMessage(g, options)
-	if g.TopGroup().status == corev1.ConditionFalse {
-		return FalseCondition(targetCondition, targetReason, g.TopGroup().severity, "%s", targetMessage)
+	if topGroup.status == corev1.ConditionFalse {
+		return FalseCondition(targetCondition, targetReason, topGroup.severity, "%s", targetMessage)
 	}
 	return UnknownCondition(targetCondition, targetReason, "%s", targetMessage)
 }

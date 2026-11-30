@@ -346,6 +346,15 @@ func (r *ReconcilerV1A2) ReconcileNormal(
 		return copErr
 	}
 
+	// The mutate function above assigns savedStatus before CreateOrPatch
+	// returns. Guard it here so an unexpected code path cannot panic when the
+	// status is read below.
+	if savedStatus == nil {
+		statusErr := fmt.Errorf("image status was not captured during create or patch")
+		logger.Error(statusErr, "failed to update image status")
+		return statusErr
+	}
+
 	// CreateOrPatch/CreateOrUpdate doesn't patch sub-resource for creation.
 	if opRes == controllerutil.OperationResultCreated {
 		*vmiStatus = *savedStatus

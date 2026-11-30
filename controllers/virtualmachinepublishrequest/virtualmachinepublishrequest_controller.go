@@ -961,6 +961,12 @@ func (r *Reconciler) isItemCorrelatedWithVMPub(
 
 	switch tItem := item.(type) {
 	case *object.VirtualMachine:
+		// The provider may return a typed nil item with a nil error. Callers
+		// check that with the reflect-based pkgnil.IsNil, which static
+		// analysis cannot see, so guard the dereferences here as well.
+		if tItem == nil {
+			return "", false, errors.New("inventory item is nil")
+		}
 		if exists, err := r.VMProvider.ContainsExtraConfigEntry(
 			ctx,
 			tItem,
@@ -971,6 +977,10 @@ func (r *Reconciler) isItemCorrelatedWithVMPub(
 		}
 		return tItem.Reference().Value, true, nil
 	case *library.Item:
+		// See the comment above: the provider may return a nil item.
+		if tItem == nil {
+			return "", false, errors.New("library item is nil")
+		}
 		if tItem.Description != nil {
 			descriptions := itemDescriptionReg.FindStringSubmatch(*tItem.Description)
 			if len(descriptions) > 1 && descriptions[1] == string(ctx.VMPublishRequest.UID) {

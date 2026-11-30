@@ -348,7 +348,9 @@ type vmRecorderWrapper struct {
 }
 
 func (v *vmRecorderWrapper) EmitEvent(object runtime.Object, opName string, err error, ignoreSuccess bool) {
-	if opName == "Create" {
+	// Callers emit success events with a nil err, so guard err before
+	// unwrapping it below.
+	if err != nil && opName == "Create" {
 		if _, ok := errors.AsType[pkgerr.NoRequeueError](err); ok {
 			v.Warn(object, opName+"Pending", err.Error())
 			return

@@ -671,7 +671,10 @@ func (r *ReconcileVirtualMachineService) getVirtualMachinesSelectedByVMService(
 	ctx *pkgctx.VirtualMachineServiceContext) (*vmopv1.VirtualMachineList, error) {
 
 	if len(ctx.VMService.Spec.Selector) == 0 {
-		return nil, nil
+		// A service without a label selector selects no VMs. Return an empty
+		// list instead of nil so callers can range over the result without
+		// having to guard against a nil list.
+		return &vmopv1.VirtualMachineList{}, nil
 	}
 
 	vmList := &vmopv1.VirtualMachineList{}

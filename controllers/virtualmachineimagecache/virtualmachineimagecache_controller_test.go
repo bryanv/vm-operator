@@ -1243,7 +1243,9 @@ func (m *fakeClient) GetLibraryItemID(
 	if fn := m.getLibraryItemIDFn; fn != nil {
 		return fn(ctx, itemID)
 	}
-	return nil, nil
+	// The real provider either returns an item or an error, so mirror that
+	// here instead of returning a nil item without an error.
+	return &library.Item{ID: itemID}, nil
 }
 
 func (m *fakeClient) ListLibraryItems(

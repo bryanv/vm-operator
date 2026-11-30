@@ -37,24 +37,28 @@ func TestNewConditionsGroup(t *testing.T) {
 	g.Expect(got).To(HaveLen(5))
 
 	// The top group should be False/Error and it should have one condition
-	g.Expect(got.TopGroup().status).To(Equal(corev1.ConditionFalse))
-	g.Expect(got.TopGroup().severity).To(Equal(vmopv1a1.ConditionSeverityError))
-	g.Expect(got.TopGroup().conditions).To(HaveLen(1))
+	topGroup := mustGroup(t, got.TopGroup())
+	g.Expect(topGroup.status).To(Equal(corev1.ConditionFalse))
+	g.Expect(topGroup.severity).To(Equal(vmopv1a1.ConditionSeverityError))
+	g.Expect(topGroup.conditions).To(HaveLen(1))
 
 	// The true group should be true and it should have two conditions
-	g.Expect(got.TrueGroup().status).To(Equal(corev1.ConditionTrue))
-	g.Expect(got.TrueGroup().severity).To(Equal(vmopv1a1.ConditionSeverityNone))
-	g.Expect(got.TrueGroup().conditions).To(HaveLen(2))
+	trueGroup := mustGroup(t, got.TrueGroup())
+	g.Expect(trueGroup.status).To(Equal(corev1.ConditionTrue))
+	g.Expect(trueGroup.severity).To(Equal(vmopv1a1.ConditionSeverityNone))
+	g.Expect(trueGroup.conditions).To(HaveLen(2))
 
 	// The error group should be False/Error and it should have one condition
-	g.Expect(got.ErrorGroup().status).To(Equal(corev1.ConditionFalse))
-	g.Expect(got.ErrorGroup().severity).To(Equal(vmopv1a1.ConditionSeverityError))
-	g.Expect(got.ErrorGroup().conditions).To(HaveLen(1))
+	errorGroup := mustGroup(t, got.ErrorGroup())
+	g.Expect(errorGroup.status).To(Equal(corev1.ConditionFalse))
+	g.Expect(errorGroup.severity).To(Equal(vmopv1a1.ConditionSeverityError))
+	g.Expect(errorGroup.conditions).To(HaveLen(1))
 
 	// The warning group should be False/Warning and it should have two conditions
-	g.Expect(got.WarningGroup().status).To(Equal(corev1.ConditionFalse))
-	g.Expect(got.WarningGroup().severity).To(Equal(vmopv1a1.ConditionSeverityWarning))
-	g.Expect(got.WarningGroup().conditions).To(HaveLen(2))
+	warningGroup := mustGroup(t, got.WarningGroup())
+	g.Expect(warningGroup.status).To(Equal(corev1.ConditionFalse))
+	g.Expect(warningGroup.severity).To(Equal(vmopv1a1.ConditionSeverityWarning))
+	g.Expect(warningGroup.conditions).To(HaveLen(2))
 
 	// got[0] should be False/Error and it should have one condition
 	g.Expect(got[0].status).To(Equal(corev1.ConditionFalse))
@@ -145,6 +149,21 @@ func TestMergeRespectPriority(t *testing.T) {
 			g.Expect(got).To(haveSameStateOf(tt.want))
 		})
 	}
+}
+
+// mustGroup returns a copy of the given condition group, failing the test if
+// the group is nil. The conditionGroups accessors return nil when there is no
+// group with the requested status and severity, so the nil check happens here
+// instead of panicking at the dereference site.
+func mustGroup(t *testing.T, group *conditionGroup) conditionGroup {
+	t.Helper()
+
+	if group == nil {
+		t.Fatal("expected a non-nil condition group")
+		return conditionGroup{}
+	}
+
+	return *group
 }
 
 func conditionsWithSource(obj Setter, conditions ...*vmopv1a1.Condition) []localizedCondition {

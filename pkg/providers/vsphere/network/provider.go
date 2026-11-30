@@ -182,9 +182,12 @@ type collector struct {
 func (c collector) collect(ctx context.Context) (*Info, []error) {
 	var errs []error
 
+	restoreValue, restoreRequested := c.vm.Annotations[VPCInterfaceRestoredAnnotation]
 	info := &Info{
-		Identity: observationIdentity(c.vm, c.moVM),
-		Complete: true,
+		Identity:           observationIdentity(c.vm, c.moVM),
+		Complete:           true,
+		RestoreRequested:   restoreRequested,
+		restoredInterfaces: restoredInterfaceNames(restoreValue),
 	}
 
 	adapters, ok := observeAdapters(c.moVM)

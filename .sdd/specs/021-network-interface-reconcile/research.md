@@ -411,6 +411,19 @@ The branch (`2b5b2c2b6`) was deployed with its CRDs, and `supports_VM_service_ne
 
 Not covered on VPC: SR-IOV and VRDMA, Windows guests, live operations through VM Operator (`Policy.LiveChanges` is not wired), Edit-based recovery of a card that lost its port to a duplicate attachment, the duplicate-IP case, NSX-T (NCP) segments, and the R9 crash-between-steps cases, which have nothing to test until the T017 operation record exists. The experimental E2E cases were not run; the T029 VPC re-point case was reproduced by hand as above.
 
+#### Supervisor runs with T026, 2026-11-30
+
+Same testbed as above (vCenter 9.2.0 build 25967536, NSX 9.2.0.0 build 25967425), with `cb229cb40` deployed: the VPC and NSX-T attachment Edit (gated, `Policy.EditAttachments` false), the SubnetPort attachment-ID wait, and the VPC restore fold (`MatchRestored`). `supports_VM_service_network_hot_plug` was active and `VMNetworkUnitNumbers` was off.
+
+- **Parity.** After the redeploy, the three managed VMs of the earlier runs (powered off, VPC `Subnet` interfaces) kept every adapter field (key, unit, MAC, external ID, subnet ID, port) and every VM and interface condition, including `lastTransitionTime`. No Event was emitted. The fourth VM carries `vmoperator.vmware.com/paused` from the earlier runs and was not reconciled.
+- **Restore simulation.** A real NSX restore was not run. Its observation was reproduced instead: a VM was created with a spec `macAddr`, so VM Operator writes the MAC into the SubnetPort's address binding. Deleting the SubnetPort (cluster-admin; `supervisor-admin` may not) makes VM Operator recreate it with the same MAC and a new UID and attachment ID, which is what NSX leaves after a restore. The annotation `nsx/reconfigure-nic` was then set, with the interface names that nsx-operator writes (`UpdateReconfigureNicAnnotation` appends each restored interface's name, from the SubnetPort's attachment reference, separated by ", ").
+- **Running VM.** Deleting the SubnetPort and setting `nsx/reconfigure-nic=eth0` led, within about 2 s, to one reconfigure that VM Operator logged as the restore task ("Reconfiguring VM network devices for restored VPC SubnetPorts", one device change). vCenter's event shows `device(4000)` modified: new `externalId` and DV port, MAC, unit, subnet ID, and PCI slot kept. The annotation was then removed, every condition was True, and one `NetworkInterfaceReady` Event was emitted. Setting the annotation again on the converged VM only removed it, with no device change.
+- **Powered off.** The same steps while powered off replaced the adapter, as before: vCenter reused key 4000 and unit 7 (R1) but reset the PCI slot (`pciSlotNumber 33 -> <unset>`), the signature of Remove+Add. The powered-off path removed the annotation.
+- **Named interfaces.** With the restore pending on `eth0` of a running VM and the annotation naming only `eth9`, nothing was applied for 30 s: `eth0` reported `PowerOffRequired`, and the annotation was removed because no named interface was pending. Naming `eth0` then gave the live Edit (no slot reset) and Ready.
+- **IP.** The recreated SubnetPort got a new IP (172.26.0.58), while the guest kept its earlier lease (172.26.0.62), which VM Operator published from Tools about 15 s after the Edit. That is an artifact of the simulation, which makes a new allocation; a restore brings back the original allocation.
+
+Not covered: a real NSX restore, the gated attachment Edit (needs `Policy.EditAttachments`), and a SubnetPort that reports Ready without an attachment ID, which nsx-operator could not be made to produce.
+
 ### Implementation verification on a Supervisor, 2026-11-15
 
 Same vCenter/ESXi 9.2 VDS environment, with the hot-plug capability enabled and VM Operator built from the implementation branch. The VMs used Photon OS 5.0.

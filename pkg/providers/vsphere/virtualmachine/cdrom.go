@@ -756,11 +756,28 @@ func buildControllerMaps(curDevices object.VirtualDeviceList) (
 		}
 
 		if ctrlID, ok := ctrlKeyMap[ctrlKey]; ok {
-			ctrlUsedUnitNumMap[ctrlID][*unitNum] = struct{}{}
+			markUnitNumInUse(ctrlUsedUnitNumMap, ctrlID, *unitNum)
 		}
 	}
 
 	return ctrlMap, ctrlUsedUnitNumMap
+}
+
+// markUnitNumInUse records that unitNum is in use on the controller identified
+// by ctrlID. The controller's set of used unit numbers is created when it does
+// not already exist because assigning to an entry of a nil map panics.
+func markUnitNumInUse(
+	ctrlUsedUnitNumMap map[pkgutil.ControllerID]map[int32]struct{},
+	ctrlID pkgutil.ControllerID,
+	unitNum int32) {
+
+	usedUnitNums, ok := ctrlUsedUnitNumMap[ctrlID]
+	if !ok || usedUnitNums == nil {
+		usedUnitNums = make(map[int32]struct{})
+		ctrlUsedUnitNumMap[ctrlID] = usedUnitNums
+	}
+
+	usedUnitNums[unitNum] = struct{}{}
 }
 
 // ensureAllCdromsHaveControllersAssigned ensures all CD-ROM devices are
@@ -803,7 +820,7 @@ func ensureAllCdromsHaveControllersAssigned(
 		curDevices.AssignController(cdrom, ctrl)
 		cdrom.GetVirtualDevice().UnitNumber = spec.UnitNumber
 		curDevices = append(curDevices, cdrom)
-		ctrlUsedUnitNumMap[ctrlKey][*spec.UnitNumber] = struct{}{}
+		markUnitNumInUse(ctrlUsedUnitNumMap, ctrlKey, *spec.UnitNumber)
 	}
 
 	return nil

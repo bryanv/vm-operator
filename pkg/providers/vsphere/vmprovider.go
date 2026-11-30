@@ -525,6 +525,29 @@ func (vs *vSphereVMProvider) getVM(
 	return vcVM, nil
 }
 
+// getVMFound is the same as getVM with notFoundReturnErr set, except the
+// returned VirtualMachine is guaranteed to be non-nil when the returned error
+// is nil. The explicit guard here, instead of relying on the boolean argument
+// to getVM, is what allows callers, and static analysis, to know the result may
+// be dereferenced.
+func (vs *vSphereVMProvider) getVMFound(
+	vmCtx pkgctx.VirtualMachineContext,
+	client *vcclient.Client) (*object.VirtualMachine, error) {
+
+	vcVM, err := vs.getVM(vmCtx, client, true)
+	if err != nil {
+		return nil, err
+	}
+
+	if vcVM == nil {
+		// getVM returns an error when the VM is not found and
+		// notFoundReturnErr is set, so this should not be reachable.
+		return nil, fmt.Errorf("VirtualMachine %q was not found on VC", vmCtx.VM.Name)
+	}
+
+	return vcVM, nil
+}
+
 func (vs *vSphereVMProvider) getOrComputeCPUMinFrequency(ctx context.Context) (uint64, error) {
 	minFreq := atomic.LoadUint64(&vs.minCPUFreq)
 	if minFreq == 0 {
@@ -609,7 +632,7 @@ func (vs *vSphereVMProvider) GetTasksByActID(ctx context.Context, vm *vmopv1.Vir
 	filterSpec := vimtypes.TaskFilterSpec{}
 	if vm != nil {
 		vmCtx := pkgctx.NewVirtualMachineContext(ctx, vm)
-		vcVM, err := vs.getVM(vmCtx, vcClient, true)
+		vcVM, err := vs.getVMFound(vmCtx, vcClient)
 		if err != nil {
 			return nil, fmt.Errorf("error fetching VM from VC: %w", err)
 		}

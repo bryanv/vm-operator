@@ -562,7 +562,7 @@ func (vs *vSphereVMProvider) GetVirtualMachineGuestHeartbeat(
 		return "", err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return "", err
 	}
@@ -591,7 +591,7 @@ func (vs *vSphereVMProvider) GetVirtualMachineProperties(
 		return nil, err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -650,7 +650,7 @@ func (vs *vSphereVMProvider) GetVirtualMachineFiles(
 		return nil, err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -684,7 +684,7 @@ func (vs *vSphereVMProvider) GetVirtualMachineWebMKSTicket(
 		return "", err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return "", err
 	}
@@ -712,7 +712,7 @@ func (vs *vSphereVMProvider) GetVirtualMachineHardwareVersion(
 		return 0, err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return 0, err
 	}

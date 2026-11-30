@@ -294,20 +294,29 @@ func CreateConfigSpecForPlacement(
 	if pkgcfg.FromContext(vmCtx).Features.InstanceStorage {
 		isVolumes := vmopv1util.FilterInstanceStorageVolumes(vmCtx.VM)
 
-		for idx, dev := range CreateInstanceStorageDiskDevices(isVolumes) {
-			configSpec.DeviceChange = append(configSpec.DeviceChange, &vimtypes.VirtualDeviceConfigSpec{
-				Operation:     vimtypes.VirtualDeviceConfigSpecOperationAdd,
-				FileOperation: vimtypes.VirtualDeviceConfigSpecFileOperationCreate,
-				Device:        dev,
-				Profile: []vimtypes.BaseVirtualMachineProfileSpec{
-					&vimtypes.VirtualMachineDefinedProfileSpec{
-						ProfileId: storageClassesToIDs[isVolumes[idx].PersistentVolumeClaim.InstanceVolumeClaim.StorageClass],
-						ProfileData: &vimtypes.VirtualMachineProfileRawData{
-							ExtensionKey: "com.vmware.vim.sps",
+		// FilterInstanceStorageVolumes() returns a nil slice when the VM has no
+		// instance storage volumes. There are no disks to add in that case, and
+		// the index correlation with isVolumes below would not hold.
+		if isVolumes != nil {
+			for idx, dev := range CreateInstanceStorageDiskDevices(isVolumes) {
+				if idx >= len(isVolumes) {
+					return vimtypes.VirtualMachineConfigSpec{}, fmt.Errorf(
+						"instance storage disk device %d has no matching instance storage volume", idx)
+				}
+				configSpec.DeviceChange = append(configSpec.DeviceChange, &vimtypes.VirtualDeviceConfigSpec{
+					Operation:     vimtypes.VirtualDeviceConfigSpecOperationAdd,
+					FileOperation: vimtypes.VirtualDeviceConfigSpecFileOperationCreate,
+					Device:        dev,
+					Profile: []vimtypes.BaseVirtualMachineProfileSpec{
+						&vimtypes.VirtualMachineDefinedProfileSpec{
+							ProfileId: storageClassesToIDs[isVolumes[idx].PersistentVolumeClaim.InstanceVolumeClaim.StorageClass],
+							ProfileData: &vimtypes.VirtualMachineProfileRawData{
+								ExtensionKey: "com.vmware.vim.sps",
+							},
 						},
 					},
-				},
-			})
+				})
+			}
 		}
 	}
 

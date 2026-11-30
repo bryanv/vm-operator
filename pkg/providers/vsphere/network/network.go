@@ -188,6 +188,14 @@ func CreateNetworkDevices(
 			continue
 		}
 
+		if obj == nil {
+			// Defensive: a nil object would be stored in objs and later
+			// dereferenced when the device is built from it.
+			errs = append(errs,
+				fmt.Errorf("no network interface object returned for interface %s", interfaceSpec.Name))
+			continue
+		}
+
 		objs = append(objs, obj)
 	}
 

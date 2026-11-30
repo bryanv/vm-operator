@@ -313,6 +313,13 @@ func (s *Session) reconcilePoweredOffOrPoweredOnVM(
 	case vimtypes.VirtualMachinePowerStatePoweredOff:
 
 		if useResizeArgs {
+			if resizeArgs == nil {
+				// Defensive: the resize args are built above when
+				// useResizeArgs is set, but a nil value here would panic while
+				// it is used below.
+				return fmt.Errorf(
+					"no resize args were built for VirtualMachine %q", vmCtx.VM.Name)
+			}
 
 			resizeArgs.NetworkResults = &networkResults
 			if err := s.resizeVMWhenPoweredStateOff(
@@ -325,6 +332,11 @@ func (s *Session) reconcilePoweredOffOrPoweredOnVM(
 			}
 
 		} else {
+			if updateArgs == nil {
+				// Defensive: see the note about the resize args above.
+				return fmt.Errorf(
+					"no update args were built for VirtualMachine %q", vmCtx.VM.Name)
+			}
 
 			updateArgs.NetworkResults = &networkResults
 			if err := s.poweredOffReconfigure(

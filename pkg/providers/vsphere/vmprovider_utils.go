@@ -269,6 +269,19 @@ func GetVirtualMachineImageSpecAndStatus(
 			fmt.Errorf("%s: %w", msg, objErr)
 	}
 
+	if obj == nil {
+		// Defensive: an image object is expected whenever the lookups above did
+		// not fail, but dereferencing a nil object here would panic, so mark the
+		// VM in error instead.
+		reason := "Unknown"
+		conditions.MarkFalse(vmCtx.VM, vmopv1.VirtualMachineConditionImageReady, reason, "%s", reason)
+
+		return nil,
+			vmopv1.VirtualMachineImageSpec{},
+			vmopv1.VirtualMachineImageStatus{},
+			fmt.Errorf("%s: no image object was resolved for image %q", reason, vmCtx.VM.Spec.Image.Name)
+	}
+
 	// Ensure the GVK for the object is synced back into the object since
 	// the object's APIVersion and Kind fields may be used later.
 	if err := kube.SyncGVKToObject(obj, k8sClient.Scheme()); err != nil {

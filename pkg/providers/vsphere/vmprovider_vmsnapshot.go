@@ -101,7 +101,7 @@ func (vs *vSphereVMProvider) GetSnapshotSize(
 		return 0, err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get VirtualMachine %q: %w", vmCtx.VM.Name, err)
 	}
@@ -139,7 +139,7 @@ func (vs *vSphereVMProvider) SyncVMSnapshotTreeStatus(
 		return err
 	}
 
-	vcVM, err := vs.getVM(vmCtx, client, true)
+	vcVM, err := vs.getVMFound(vmCtx, client)
 	if err != nil {
 		return fmt.Errorf("failed to get VirtualMachine %q: %w", vmCtx.VM.Name, err)
 	}

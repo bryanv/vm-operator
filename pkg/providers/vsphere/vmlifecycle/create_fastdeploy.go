@@ -185,11 +185,13 @@ func fastDeploy(
 		}
 	}()
 
+	// These slices are created empty instead of being left nil since they are
+	// passed to, and then indexed by, the fast deploy functions below.
 	var (
-		disks                      []*vimtypes.VirtualDisk
-		diskSpecs                  []*vimtypes.VirtualDeviceConfigSpec
-		srcDiskPaths               []string
-		dstDiskPaths               []string
+		disks                      = make([]*vimtypes.VirtualDisk, 0, len(createArgs.ConfigSpec.DeviceChange))
+		diskSpecs                  = make([]*vimtypes.VirtualDeviceConfigSpec, 0, len(createArgs.ConfigSpec.DeviceChange))
+		srcDiskPaths               = make([]string, 0, len(createArgs.ConfigSpec.DeviceChange))
+		dstDiskPaths               = make([]string, 0, len(createArgs.ConfigSpec.DeviceChange))
 		dstDiskPathToSrcDiskPath   = map[string]string{}
 		dstDiskPathToDiskSpecIndex = map[string]int{}
 	)

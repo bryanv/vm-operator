@@ -1121,6 +1121,11 @@ func verifyBackupDataInExtraConfig(
 	moID := vcVM.Reference().Value
 	objVM := ctx.GetVMFromMoID(moID)
 	Expect(objVM).NotTo(BeNil())
+	if objVM == nil {
+		// The assertion above fails the spec, but return here so the calls
+		// below never operate on a nil VM.
+		return
+	}
 	var moVM mo.VirtualMachine
 	Expect(objVM.Properties(ctx, objVM.Reference(), []string{"config.extraConfig"}, &moVM)).To(Succeed())
 	ecMap := pkgutil.OptionValues(moVM.Config.ExtraConfig).StringMap()

@@ -1427,9 +1427,7 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 	})
 
 	Context("provider and SR-IOV gate", func() {
-		const vdsOnly = "live network changes are supported only with vSphere Distributed Switch networking"
-
-		DescribeTable("Spec 021 T031: defers a live Add unless the provider is VDS or Named",
+		DescribeTable("Spec 021 T031: keeps a live Add on every known provider",
 			func(pt pkgcfg.NetworkProviderType, live bool) {
 				in := liveInput(photon(), "eth0")
 				in.ProviderType = pt
@@ -1442,29 +1440,38 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 				Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
 				Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
 				Expect(p.Actions[0].Message).To(ContainSubstring(
-					"requires the VM to be powered off because " + vdsOnly))
+					`requires the VM to be powered off because the network provider "" is not known`))
 				Expect(p.DeviceChanges().Specs()).To(BeEmpty())
 				Expect(calls).To(BeZero())
 			},
 			Entry("VDS", pkgcfg.NetworkProviderTypeVDS, true),
 			Entry("Named", pkgcfg.NetworkProviderTypeNamed, true),
-			Entry("NSXT", pkgcfg.NetworkProviderTypeNSXT, false),
-			Entry("VPC", pkgcfg.NetworkProviderTypeVPC, false),
+			Entry("Spec 021 T031: NSXT", pkgcfg.NetworkProviderTypeNSXT, true),
+			Entry("Spec 021 T031: VPC", pkgcfg.NetworkProviderTypeVPC, true),
 			Entry("unset", pkgcfg.NetworkProviderType(""), false),
 		)
 
-		It("Spec 021 T031: defers a live Remove with an NSXT provider without calling Eligibility", func() {
+		It("Spec 021 T031: keeps a live Remove with an NSXT provider", func() {
 			in := liveInput(photon(), "eth0")
 			in.ProviderType = pkgcfg.NetworkProviderTypeNSXT
 			p := matchAndPlan(ctx, removeInfo(dvpgCard(4001, 8, matchPGB)), in)
-			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Deferred"}))
-			Expect(p.Actions[1].Message).To(ContainSubstring(vdsOnly))
-			Expect(calls).To(BeZero())
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp", "adapter-4001=Remove"}))
+			Expect(calls).To(Equal(1))
 		})
 
-		It("Spec 021 T031: defers a live Add when an interface uses another provider", func() {
+		It("Spec 021 T031: keeps a live Add when interfaces use different known providers", func() {
 			other := readyIface("eth1", dvpgTarget(matchPGB))
 			other.Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+			info := matchInfo([]network.InterfaceState{
+				readyIface("eth0", dvpgTarget(matchPGA)), other,
+			})
+			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0", "eth1"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add", "eth1=Add"}))
+		})
+
+		It("Spec 021 T031: defers a live Add when an interface uses an unknown provider", func() {
+			other := readyIface("eth1", dvpgTarget(matchPGB))
+			other.Provider.Ref.Type = pkgcfg.NetworkProviderType("bogus")
 			info := matchInfo([]network.InterfaceState{
 				readyIface("eth0", dvpgTarget(matchPGA)), other,
 			})
@@ -1472,8 +1479,64 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 
 			Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
 			Expect(p.Actions[0].Message).To(ContainSubstring(
-				"only when every interface uses vSphere Distributed Switch networking"))
+				`network interface "eth1" uses the unknown network provider "bogus"`))
 			Expect(calls).To(BeZero())
+		})
+
+		Context("Spec 021 T031: NSX", func() {
+			nsxIface := func(name string, extID network.FieldIntent) network.InterfaceState {
+				iface := readyIface(name, &network.Attachment{
+					Backing:    network.BackingID{Kind: network.BackingKindNSXSegment, ID: matchLSUUID},
+					ExternalID: extID,
+					MAC:        network.MACPolicy{Pinned: matchMACB},
+				})
+				iface.Provider.Ref.Type = pkgcfg.NetworkProviderTypeVPC
+				return iface
+			}
+			nsxInput := func() network.PlanInput {
+				in := liveInput(photon(), "eth0")
+				in.ProviderType = pkgcfg.NetworkProviderTypeVPC
+				return in
+			}
+
+			It("keeps a live Add with an attachment ID", func() {
+				p := matchAndPlan(ctx, matchInfo([]network.InterfaceState{nsxIface("eth0", setIntent(matchExtB))}), nsxInput())
+				Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+				card := p.DeviceChanges().Specs()[0].GetVirtualDeviceConfigSpec().Device.(*vimtypes.VirtualVmxnet3)
+				Expect(card.ExternalId).To(Equal(matchExtB))
+				Expect(card.MacAddress).To(Equal(matchMACB))
+			})
+
+			DescribeTable("defers a live Add without an attachment ID",
+				func(extID network.FieldIntent) {
+					p := matchAndPlan(ctx, matchInfo([]network.InterfaceState{nsxIface("eth0", extID)}), nsxInput())
+					Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+					Expect(p.Actions[0].Proposed).To(Equal(network.ActionAdd))
+					Expect(p.Actions[0].Message).To(ContainSubstring(
+						`the NSX attachment ID of network interface "eth0" is not known`))
+					Expect(calls).To(BeZero())
+				},
+				Entry("Keep", keepIntent),
+				Entry("Set to an empty value", setIntent("")),
+			)
+
+			It("defers a live Add whose attachment ID an observed adapter carries", func() {
+				// The adapter is claimed by eth1, which keeps it, so eth0 is
+				// an Add that would duplicate the attachment ID.
+				eth1 := nsxIface("eth1", setIntent(matchExtA))
+				eth1.Provider.Target.MAC.Pinned = matchMACA
+				info := matchInfo(
+					[]network.InterfaceState{nsxIface("eth0", setIntent(matchExtA)), eth1},
+					nsxCard(4000, matchExtA, matchMACA))
+				in := nsxInput()
+				in.CardBackings = pgBackings("eth0", "eth1")
+				p := matchAndPlan(ctx, info, in)
+
+				Expect(p.Actions[0].Interface).To(Equal("eth0"))
+				Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
+				Expect(p.Actions[0].Message).To(ContainSubstring(
+					`adapter 4000 already carries the NSX attachment ID of network interface "eth0"`))
+			})
 		})
 
 		It("Spec 021 T031: defers a live Remove of an SR-IOV adapter even when eligible", func() {

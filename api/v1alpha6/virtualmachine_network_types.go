@@ -394,12 +394,12 @@ type VirtualMachineNetworkInterfaceSpec struct {
 	//   powered on.
 	//
 	// - With network hot plug support, re-pointing the interface at a
-	//   different network edits its existing device in place where supported,
-	//   keeping its unit number, device key, and, where it remains valid for
-	//   the new network, its MAC address. A change to this field remains a
-	//   replacement. Changes the platform cannot apply to a powered-on VM wait
-	//   until the VM is powered off; the VM is never power-cycled
-	//   automatically.
+	//   different network also replaces its device, at the same unit number,
+	//   so the guest sees a new network adapter. The replacement is applied
+	//   while the VM is powered on where the platform and the guest support
+	//   removing and adding the device live, and otherwise waits until the VM
+	//   is powered off; the VM is never power-cycled automatically. A change
+	//   to this field remains a replacement at the new unit number.
 	UnitNumber *int32 `json:"unitNumber,omitempty"`
 
 	// +optional

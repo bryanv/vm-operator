@@ -2036,73 +2036,63 @@ func vmNetworkTests() {
 						})
 					})
 
-					Context("Spec 020 T026: with attachment edits", func() {
-						BeforeEach(func() {
-							// A VPC attachment Edit needs the subnet ID that
-							// vCenter reads back on a VPC card, which vcsim
-							// does not keep, so the plan and builder tests
-							// cover VPC.
-							if networkEnv != builder.NetworkEnvVDS {
-								Skip("vcsim models only VDS attachment edits")
-							}
-							// Without MutableNetworks, today's same-name orphan
-							// edit is not planned, so only the attachment Edit
-							// keeps the adapter.
-							pkgcfg.SetContext(parentCtx, func(config *pkgcfg.Config) {
-								config.Features.MutableNetworks = false
+					// Spec 020 T026: with ReplaceAttachments, a powered-off
+					// re-point replaces the adapter even where today's
+					// same-name orphan edit (MutableNetworks is on here)
+					// would edit it in place. An adapter field that no network
+					// reconciler owns survives an Edit but not a Remove+Add,
+					// which in vcsim reuses the key and the unit-based MAC
+					// address, so it tells them apart.
+					DescribeTableSubtree("Spec 020 T026: a powered-off re-point",
+						func(replaceAttachments bool) {
+							BeforeEach(func() {
+								parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+									p.ReplaceAttachments = replaceAttachments
+								})
 							})
-							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
-								p.EditAttachments = true
-							})
-						})
 
-						It("Spec 020 T026: edits a powered-off adapter in place, keeping its key and MAC", func() {
-							vcVM := createVM(vmopv1.VirtualMachinePowerStateOff)
+							It("Spec 020 T026: is applied", func() {
+								vcVM := createVM(vmopv1.VirtualMachinePowerStateOff)
 
-							cards := func() []*vimtypes.VirtualEthernetCard {
-								GinkgoHelper()
+								card := func() *vimtypes.VirtualEthernetCard {
+									GinkgoHelper()
+									devList, err := vcVM.Device(ctx)
+									Expect(err).ToNot(HaveOccurred())
+									l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+									Expect(l).To(HaveLen(1))
+									return l[0].(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
+								}
+
 								devList, err := vcVM.Device(ctx)
 								Expect(err).ToNot(HaveOccurred())
-								var out []*vimtypes.VirtualEthernetCard
-								for _, d := range devList.SelectByType(&vimtypes.VirtualEthernetCard{}) {
-									out = append(out, d.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard())
+								dev := devList.SelectByType(&vimtypes.VirtualEthernetCard{})[0]
+								dev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().WakeOnLanEnabled = ptr.To(true)
+								Expect(vcVM.EditDevice(ctx, dev)).To(Succeed())
+								Expect(card().WakeOnLanEnabled).To(HaveValue(BeTrue()))
+
+								useNetwork(networkName1)
+								Expect(pkgerr.IsRequeueError(onePass())).To(BeTrue())
+								np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[0], 1)
+
+								Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
+								Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+
+								after := card()
+								if replaceAttachments {
+									Expect(after.WakeOnLanEnabled == nil || !*after.WakeOnLanEnabled).To(BeTrue())
+								} else {
+									Expect(after.WakeOnLanEnabled).To(HaveValue(BeTrue()))
 								}
-								return out
-							}
 
-							// An adapter field that no network reconciler owns
-							// survives an Edit but not a Remove+Add, which in
-							// vcsim reuses the key and the unit-based MAC address.
-							devList, err := vcVM.Device(ctx)
-							Expect(err).ToNot(HaveOccurred())
-							card := devList.SelectByType(&vimtypes.VirtualEthernetCard{})[0]
-							card.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().WakeOnLanEnabled = ptr.To(true)
-							Expect(vcVM.EditDevice(ctx, card)).To(Succeed())
-
-							before := cards()
-							Expect(before).To(HaveLen(1))
-							Expect(before[0].WakeOnLanEnabled).To(HaveValue(BeTrue()))
-							key, mac := before[0].Key, before[0].MacAddress
-
-							useNetwork(networkName1)
-							Expect(pkgerr.IsRequeueError(onePass())).To(BeTrue())
-							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[0], 1)
-
-							Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
-							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
-
-							after := cards()
-							Expect(after).To(HaveLen(1))
-							Expect(after[0].Key).To(Equal(key))
-							Expect(after[0].WakeOnLanEnabled).To(HaveValue(BeTrue()))
-							Expect(after[0].MacAddress).To(Equal(mac))
-
-							devList, err = vcVM.Device(ctx)
-							Expect(err).ToNot(HaveOccurred())
-							l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
-							np.assertEthernetCard(ctx, l[0], vm.Spec.Network.Interfaces[0], 1)
-						})
-					})
+								devList, err = vcVM.Device(ctx)
+								Expect(err).ToNot(HaveOccurred())
+								l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+								np.assertEthernetCard(ctx, l[0], vm.Spec.Network.Interfaces[0], 1)
+							})
+						},
+						Entry("Spec 020 T026: is replaced with ReplaceAttachments", true),
+						Entry("Spec 020 T026: is edited in place without it, as today", false),
+					)
 
 					It("does not retire anything on a pass that submits network device changes", func() {
 						createVM(vmopv1.VirtualMachinePowerStateOff)

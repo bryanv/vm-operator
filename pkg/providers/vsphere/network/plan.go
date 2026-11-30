@@ -31,10 +31,6 @@ const (
 	// ActionEdit edits the interface's matched adapter in place.
 	ActionEdit ActionKind = "Edit"
 
-	// ActionDisconnect disconnects the interface's matched adapter while its
-	// replacement attachment is pending.
-	ActionDisconnect ActionKind = "Disconnect"
-
 	// ActionRemove removes an adapter that no desired interface owns.
 	ActionRemove ActionKind = "Remove"
 
@@ -142,7 +138,7 @@ type Action struct {
 // changes reports whether the action carries a hardware change.
 func (a Action) changes() bool {
 	switch a.Kind {
-	case ActionAdd, ActionEdit, ActionDisconnect, ActionRemove, ActionReplace:
+	case ActionAdd, ActionEdit, ActionRemove, ActionReplace:
 		return true
 	case ActionNoOp, ActionDeferred:
 	}
@@ -395,9 +391,8 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 	for i, action := range p.Actions {
 		switch action.Kind {
 		case ActionAdd, ActionReplace, ActionEdit:
-			if iface := info.Interfaces[i]; action.Kind == ActionEdit &&
-				(restoreEdit(iface, in) || usesAttachmentEdit(info, iface, in)) {
-				// An attachment Edit edits the observed card and takes the
+			if action.Kind == ActionEdit && restoreEdit(info.Interfaces[i], in) {
+				// A restore Edit edits the observed card and takes the
 				// backing itself, so no new card is built.
 				continue
 			}
@@ -406,8 +401,11 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 				p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, err.Error())
 				continue
 			}
+			if action.Kind == ActionReplace && in.Policy.ReplaceAttachments {
+				pinToReplacedUnit(card, adapters[action.Adapter])
+			}
 			newCards[i] = card
-		case ActionNoOp, ActionDisconnect, ActionRemove, ActionDeferred:
+		case ActionNoOp, ActionRemove, ActionDeferred:
 		}
 	}
 
@@ -417,7 +415,7 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 		switch action.Kind {
 		case ActionRemove, ActionReplace:
 			removing[action.Adapter] = i
-		case ActionNoOp, ActionAdd, ActionEdit, ActionDisconnect, ActionDeferred:
+		case ActionNoOp, ActionAdd, ActionEdit, ActionDeferred:
 		}
 	}
 	for _, a := range info.Adapters {
@@ -447,22 +445,13 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 					Backing:    in.CardBackings[iface.Spec.Name],
 					PowerState: in.PowerState,
 				})
-			} else if usesAttachmentEdit(info, iface, in) {
-				_, err = BuildAttachmentEdit(p.changes, adapters[action.Adapter], AttachmentEditInput{
-					Target:     iface.Provider.Target,
-					Backing:    in.CardBackings[iface.Spec.Name],
-					PowerState: in.PowerState,
-					// The ready attachment is connected in the same Edit,
-					// without restoring previous connection settings.
-					Reconnect: true,
-				})
 			} else {
 				err = p.legacyAttachmentEdit(adapters[action.Adapter], newCards[i])
 			}
 			if err != nil {
 				p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, err.Error())
 			}
-		case ActionNoOp, ActionDisconnect, ActionRemove, ActionDeferred:
+		case ActionNoOp, ActionRemove, ActionDeferred:
 		}
 	}
 
@@ -509,10 +498,9 @@ func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 		action.Kind = ActionNoOp
 		action.Reason = PlanReasonProviderPending
 		if iface.AttachmentChange == AttachmentChangeReplacement {
-			// TODO(T027): With Policy.EditAttachments and the operation
-			// evidence that distinguishes an unfinished handoff from a later
-			// guest disconnect, plan ActionDisconnect here. Until then the
-			// old adapter stays connected.
+			// The old adapter stays connected until the new attachment is
+			// applied: without an operation record, a pending replacement is
+			// not disconnected (owner decision, 2026-11-30).
 			action.Reason = PlanReasonReplacementPending
 		}
 		return action
@@ -553,7 +541,7 @@ func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 			m.AdapterKey)
 	case AttachmentChangeReplacement:
 		action.Reason = PlanReasonAttachmentPending
-		if attachmentEditAllowed(info, iface, in) {
+		if attachmentEditAllowed(iface, in) {
 			action.Kind = ActionEdit
 			action.Message = fmt.Sprintf(
 				"edit adapter %d to attach network interface %q to its desired network",
@@ -571,25 +559,24 @@ func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 
 // attachmentEditAllowed reports whether an attachment replacement on an
 // adapter claimed by a match of the given kind may be planned as an Edit of
-// that adapter. Otherwise the adapter is replaced.
+// that adapter. Otherwise the adapter is replaced at the same unit number, so
+// the guest sees a new adapter (owner decision, 2026-11-30).
+//
+// Only two Edits remain:
+//
+//   - The live VPC restore Edit (restoreEdit), which keeps the adapter's MAC
+//     address and allocation.
+//   - Today's same-name orphan edit, planned only with MutableNetworks, the
+//     only case today's code lists the orphaned provider resources. With
+//     Policy.ReplaceAttachments it is replaced too, so every attachment
+//     change is applied the same way.
 //
 // A positional claim never permits an Edit: replacement.md forbids inferring
-// an in-place change of an adapter's attachment from position alone, so a
-// positional replacement is always Remove+Add, as today's unmatched case is.
-// This holds even when Policy.EditAttachments is enabled.
-//
-// When usesAttachmentEdit holds, an attachment Edit (BuildAttachmentEdit) is
-// planned. Otherwise today's rules apply unchanged: only the same-name orphan
-// edit is planned, and only with MutableNetworks, the only case today's code
-// lists the orphaned provider resources.
-func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool {
-	if usesAttachmentEdit(info, iface, in) {
-		return true
-	}
-
+// an in-place change of an adapter's attachment from position alone.
+func attachmentEditAllowed(iface InterfaceState, in PlanInput) bool {
 	switch iface.Match.Kind {
 	case MatchOrphan:
-		return in.MutableNetworks
+		return in.MutableNetworks && !in.Policy.ReplaceAttachments
 	case MatchRestored:
 		return restoreEdit(iface, in)
 	case MatchUnitNumber, MatchRecord, MatchIdentity:
@@ -609,111 +596,10 @@ func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool 
 // place to the new attachment, keeping its MAC address and connection
 // settings, as VM Operator has always done. The Edit is exempt from the live
 // change policy (deferLive). While the VM is powered off, the adapter is
-// replaced as before, unless usesAttachmentEdit holds.
+// replaced as before.
 func restoreEdit(iface InterfaceState, in PlanInput) bool {
 	return iface.Match.Kind == MatchRestored &&
 		in.PowerState == vimtypes.VirtualMachinePowerStatePoweredOn
-}
-
-// usesAttachmentEdit reports whether an attachment replacement of the
-// interface's claimed adapter is planned as an attachment Edit
-// (BuildAttachmentEdit). Decide and compose both use it, so an Edit is
-// composed with the builder it was decided for. It holds only for what
-// research R10 and the VPC testbed validated, so every other case keeps
-// today's behavior. NSX-T (NCP) is taken to behave as NSX VPC, its other
-// flavor, in everything this depends on (owner decision, 2026-11-30):
-//
-//   - Policy.EditAttachments is enabled.
-//   - The claim is by unit number, operation record, identity, restore, or
-//     orphan; a positional claim is never edited.
-//   - The interface's provider is VDS with a target on a distributed
-//     portgroup, or NSX (VPC or NSX-T) with a target on an NSX segment and
-//     a non-empty attachment ID. An NSX card must never be attached without
-//     its attachment ID, which gives it an NSX port that no provider
-//     resource tracks, or with an attachment ID that another adapter
-//     carries. Named networks were not validated.
-//   - The observed adapter is on a distributed portgroup, which also carries
-//     an NSX segment, and is a VMXNET3 or E1000e card. It is on the same
-//     kind of network as the target: an NSX adapter reports a subnet ID and
-//     a VDS adapter does not. A move between VDS and NSX is not validated.
-//   - The adapter has no external ID, or the target sets one. A provider
-//     that sets none would keep a previous provider's external ID, because
-//     an empty value is not an authoritative clear yet.
-//   - The Edit can be built for a powered-off VM (ValidateAttachmentEdit). A
-//     running VM's Edit is deferred until it is powered off (deferLive).
-func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
-	if !in.Policy.EditAttachments {
-		return false
-	}
-	switch iface.Match.Kind {
-	case MatchOrphan, MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored:
-	case MatchPositional, MatchNone, MatchAmbiguous:
-		return false
-	}
-
-	target := iface.Provider.Target
-	if target == nil {
-		return false
-	}
-	switch iface.Provider.Ref.Type {
-	case pkgcfg.NetworkProviderTypeVDS:
-		if target.Backing.Kind != BackingKindDVPortgroup {
-			return false
-		}
-	case pkgcfg.NetworkProviderTypeVPC, pkgcfg.NetworkProviderTypeNSXT:
-		if target.Backing.Kind != BackingKindNSXSegment ||
-			target.ExternalID.Op != IntentSet || target.ExternalID.Value == "" {
-			return false
-		}
-		// A second card with an attachment ID in use takes over its NSX port
-		// and leaves the first card dead (research, VPC testbed). Identity
-		// matching claims a card that carries the target's ID, so another
-		// card carries it only after a unit-number or record claim.
-		for _, o := range info.Adapters {
-			if o.Key != iface.Match.AdapterKey && o.Attachment.ExternalID.Op == IntentSet &&
-				o.Attachment.ExternalID.Value == target.ExternalID.Value {
-				return false
-			}
-		}
-	default:
-		return false
-	}
-
-	var a ObservedAdapter
-	found := false
-	for _, o := range info.Adapters {
-		if o.Key == iface.Match.AdapterKey {
-			a, found = o, true
-			break
-		}
-	}
-	if !found || a.Attachment.Backing.Kind != BackingKindDVPortgroup {
-		return false
-	}
-
-	switch a.device.(type) {
-	case *vimtypes.VirtualVmxnet3, *vimtypes.VirtualE1000e:
-	default:
-		return false
-	}
-
-	// The adapter must be on the target's kind of network now: a move
-	// between a VDS and an NSX network was not validated. An NSX card reads
-	// back its subnet ID and a VDS card never does (research R10, VPC
-	// testbed; NSX-T assumed as VPC), so the observed subnet ID tells them
-	// apart. An NSX-T card that reports none keeps today's behavior.
-	hasSubnetID := a.device.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().SubnetId != ""
-	if hasSubnetID != (iface.Provider.Ref.Type != pkgcfg.NetworkProviderTypeVDS) {
-		return false
-	}
-
-	if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value != "" {
-		if want := target.ExternalID; want.Op != IntentSet || want.Value == "" {
-			return false
-		}
-	}
-
-	return ValidateAttachmentEdit(a, target, vimtypes.VirtualMachinePowerStatePoweredOff) == nil
 }
 
 // decideAdapter decides the action for an adapter that no desired interface
@@ -778,7 +664,7 @@ func deferIfBlocked(
 				"%s requires the Ethernet card backing of its network, which is not resolved",
 				action.Message))
 		}
-	case ActionNoOp, ActionDisconnect, ActionRemove, ActionDeferred:
+	case ActionNoOp, ActionRemove, ActionDeferred:
 	}
 
 	return action
@@ -867,7 +753,7 @@ func deferLive(
 		} else {
 			v = eligibility().HotRemove(DeviceTypeName(dev))
 		}
-	case ActionEdit, ActionDisconnect, ActionReplace:
+	case ActionEdit, ActionReplace:
 		// TODO(T033): Apply the combinations T005 validated live.
 		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
 			"%s requires the VM to be powered off", action.Message)), true
@@ -972,6 +858,19 @@ func (p *Plan) legacyAttachmentEdit(a ObservedAdapter, newCard vimtypes.BaseVirt
 	ethDev.SubnetId = ""
 
 	return nil
+}
+
+// pinToReplacedUnit places a replacement card at the unit number of the
+// adapter it replaces, unless the card already has one, so that the guest
+// keeps the adapter's position (spec G3). Removing the old card in the same
+// task frees the unit (research R14).
+func pinToReplacedUnit(card vimtypes.BaseVirtualDevice, replaced ObservedAdapter) {
+	dev := card.GetVirtualDevice()
+	if dev.UnitNumber != nil || replaced.UnitNumber == nil {
+		return
+	}
+	unitNumber := *replaced.UnitNumber
+	dev.UnitNumber = &unitNumber
 }
 
 // buildPlannedAdd builds the new card for a Ready interface with BuildAdd.

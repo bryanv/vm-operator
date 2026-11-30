@@ -91,19 +91,15 @@ type AttachmentEditInput struct {
 	// the edited card takes ownership of it.
 	Backing vimtypes.BaseVirtualDeviceBackingInfo
 
-	// PowerState is the VM's current power state. The runtime connection is
-	// changed only while the VM is powered on.
+	// PowerState is the VM's current power state. A running VM's effective
+	// MAC address is never changed.
 	PowerState vimtypes.VirtualMachinePowerState
-
-	// Reconnect applies the reconnect half of the connection policy in the
-	// same edit: the adapter is connected while the VM is powered on, starts
-	// connected, and allows guest control. Previous connection settings are
-	// not restored. When false, the adapter's connection settings are kept.
-	Reconnect bool
 }
 
 // BuildAttachmentEdit edits the adapter's single mutable copy in c so that
-// the adapter is attached to the target, and returns that copy.
+// the adapter is attached to the target, and returns that copy. The planner
+// uses it only for the live VPC restore Edit; every other attachment change
+// replaces the adapter. The connection settings are kept.
 //
 // The copy keeps the adapter's concrete type, key, controller key, unit
 // number, PCI slot, and every field that other reconcilers own, such as
@@ -173,15 +169,6 @@ func BuildAttachmentEdit(
 		ethCard.AddressType = string(vimtypes.VirtualEthernetCardMacTypeAssigned)
 	}
 
-	if in.Reconnect {
-		connect := connectInfo(ethCard)
-		if in.PowerState == vimtypes.VirtualMachinePowerStatePoweredOn {
-			connect.Connected = true
-		}
-		connect.StartConnected = true
-		connect.AllowGuestControl = true
-	}
-
 	return dev, nil
 }
 
@@ -214,20 +201,6 @@ func (m macChange) changes(observedMAC string) bool {
 	return m.reassign || (m.pinned != "" && !strings.EqualFold(m.pinned, observedMAC))
 }
 
-// ValidateAttachmentEdit reports whether BuildAttachmentEdit can edit the
-// observed adapter to attach it to target in the given power state, without
-// copying any device or needing the target's backing. The planner uses it to
-// decide between an Edit and a replacement before composing device changes,
-// so status, which plans without backings, sees the same decision.
-func ValidateAttachmentEdit(
-	observed ObservedAdapter,
-	target *Attachment,
-	powerState vimtypes.VirtualMachinePowerState) error {
-
-	_, err := validateAttachmentEdit(observed, target, powerState)
-	return err
-}
-
 func validateAttachmentEdit(
 	observed ObservedAdapter,
 	target *Attachment,
@@ -253,35 +226,6 @@ func validateAttachmentEdit(
 	}
 
 	return e, nil
-}
-
-// BuildDisconnect edits the adapter's single mutable copy in c so that the
-// adapter is disconnected while its replacement attachment is pending, and
-// returns that copy. The adapter is not connected, does not start
-// connected, and does not allow guest control; its attachment and every
-// other field are kept. The runtime connection is meaningful only while the
-// VM is powered on, but it is reported as not connected in every power
-// state, so it is cleared regardless.
-func BuildDisconnect(
-	c *DeviceChanges,
-	observed ObservedAdapter) (vimtypes.BaseVirtualDevice, error) {
-
-	if _, err := observedEthernetCard(observed); err != nil {
-		return nil, err
-	}
-
-	dev, err := c.Edit(observed)
-	if err != nil {
-		return nil, err
-	}
-	ethCard := dev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
-
-	connect := connectInfo(ethCard)
-	connect.Connected = false
-	connect.StartConnected = false
-	connect.AllowGuestControl = false
-
-	return dev, nil
 }
 
 // observedEthernetCard returns the observed adapter's device as a read-only
@@ -360,13 +304,4 @@ func macEdit(target MACPolicy, observedAddressType string) macChange {
 		return macChange{reassign: true}
 	}
 	return macChange{}
-}
-
-// connectInfo returns the card's connection information, allocating it when
-// missing.
-func connectInfo(ethCard *vimtypes.VirtualEthernetCard) *vimtypes.VirtualDeviceConnectInfo {
-	if ethCard.Connectable == nil {
-		ethCard.Connectable = &vimtypes.VirtualDeviceConnectInfo{}
-	}
-	return ethCard.Connectable
 }

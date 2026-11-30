@@ -756,9 +756,17 @@ func attachTargetLocationCLAsWritable(
 func createLibraryFolder(ctx context.Context, finder *find.Finder, libFolder string) (*object.DatacenterFolders, *object.Folder) {
 	dc, err := finder.DatacenterList(ctx, "*")
 	Expect(err).NotTo(HaveOccurred())
+	if len(dc) == 0 {
+		Fail("vCenter has no datacenters to create the library folder in")
+	}
+
 	finder.SetDatacenter(dc[0])
 	rootFolder, err := dc[0].Folders(ctx)
 	Expect(err).NotTo(HaveOccurred())
+	if rootFolder == nil || rootFolder.VmFolder == nil {
+		Fail("the datacenter has no VM folder to create the library folder in")
+	}
+
 	folderObj, err := rootFolder.VmFolder.CreateFolder(ctx, libFolder)
 	Expect(err).NotTo(HaveOccurred())
 
@@ -823,6 +831,9 @@ func setupNonAdminUserForTests(
 	username := "gce2e-test-user-" + capiutil.RandomString(4)
 	user, err := vcenter.CreateUserAndAssignToGrp(ctx, vimClient, sshCommandRunner, username, "Admin!23Admin", "SupervisorProviderAdministrators")
 	Expect(err).ToNot(HaveOccurred())
+	if user == nil {
+		Fail(fmt.Sprintf("failed to create the %q vSphere user", username))
+	}
 
 	By("Logging in as non-admin user in supervisor")
 	kubectlPlugin := testutils.LoginWithUserWithRetry(user, supervisorClusterIP, "", "")

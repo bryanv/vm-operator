@@ -996,6 +996,9 @@ func waitForCryptoCondition(ctx context.Context, _ *e2eConfig.E2EConfig, client 
 
 	vm, err := utils.GetVirtualMachine(ctx, client, ns, vmName)
 	Expect(err).ToNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", ns, vmName))
+	}
 
 	if expectedCondition.Status == metav1.ConditionTrue {
 		Expect(vm.Status.Crypto.KeyID).NotTo(BeEmpty())

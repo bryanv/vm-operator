@@ -185,14 +185,25 @@ func WaitForVirtualMachineCreation(ctx context.Context, config *config.E2EConfig
 	WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, vmName)
 }
 
-// intervalDurations converts a config Eventually-style interval pair (as
-// returned by E2EConfig.GetIntervals, e.g. []any{"5m", "3s"}) into a
-// (timeout, poll) duration pair for wait.PollUntilContextTimeout.
-func intervalDurations(intervals []any) (timeout, poll time.Duration) {
+// intervalDurations looks up the Eventually-style interval pair for spec/key
+// (as returned by E2EConfig.GetIntervals, e.g. []any{"5m", "3s"}) and converts
+// it into a (timeout, poll) duration pair for wait.PollUntilContextTimeout.
+// It fails the spec when the e2e config has no such interval, since there is
+// then no sensible timeout to wait with.
+func intervalDurations(config *config.E2EConfig, spec, key string) (timeout, poll time.Duration) {
+	GinkgoHelper()
+
+	intervals := config.GetIntervals(spec, key)
+	if len(intervals) < 2 {
+		Fail(fmt.Sprintf("e2e config is missing the %q/%q interval pair, expected \"<timeout>, <poll>\"", spec, key))
+		return 0, 0
+	}
+
 	timeout, err := time.ParseDuration(fmt.Sprint(intervals[0]))
 	Expect(err).ToNot(HaveOccurred())
 	poll, err = time.ParseDuration(fmt.Sprint(intervals[1]))
 	Expect(err).ToNot(HaveOccurred())
+
 	return timeout, poll
 }
 
@@ -240,7 +251,7 @@ func WaitForVirtualMachineIP(
 		spec = optSpec[0]
 	}
 
-	ipTimeout, ipPoll := intervalDurations(config.GetIntervals(spec, "wait-virtual-machine-vmip"))
+	ipTimeout, ipPoll := intervalDurations(config, spec, "wait-virtual-machine-vmip")
 
 	By(fmt.Sprintf("Verify that an IP (ipv4) is allocated to the VirtualMachine '%s/%s'", ns, vmName))
 	if hasVirtualMachineIP(ctx, svClusterClient, ns, vmName, ipTimeout, ipPoll) {
@@ -249,6 +260,10 @@ func WaitForVirtualMachineIP(
 
 	vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
 	Expect(err).ToNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found while waiting for its IPv4 address", ns, vmName))
+	}
+
 	// Synced=True means promotion already completed or was never needed. For
 	// PromoteDisksMode=Disabled, the diskpromo reconciler removes the Synced
 	// condition, so it never becomes True; skip the wait for those VMs too.
@@ -260,7 +275,7 @@ func WaitForVirtualMachineIP(
 		}
 
 		By(fmt.Sprintf("VirtualMachine '%s/%s' IP not ready yet; wait for disk promotion in case it's the cause", ns, vmName))
-		promoTimeout, promoPoll := intervalDurations(config.GetIntervals("default", "wait-virtual-machine-disk-promotion"))
+		promoTimeout, promoPoll := intervalDurations(config, "default", "wait-virtual-machine-disk-promotion")
 		if err := wait.PollUntilContextTimeout(ctx, promoPoll, promoTimeout, true, func(ctx context.Context) (bool, error) {
 			vm, err := utils.GetVirtualMachine(ctx, svClusterClient, ns, vmName)
 			if err != nil {
@@ -521,6 +536,10 @@ func WaitForBootDiskPVC(
 	}, config.GetIntervals(opts.spec(), "wait-virtual-machine-condition-update")...).
 		Should(Succeed(), "Timed out waiting for boot disk to be found in spec.volumes")
 
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found while waiting for its boot disk PVC", ns, vmName))
+	}
+
 	return bootDiskVolName, vm
 }
 
@@ -688,6 +707,9 @@ func WaitForLinuxPrepCustomizeNextPowerOnFalse(
 func GetVirtualMachineMOID(ctx context.Context, client ctrlclient.Client, ns, vmName string) string {
 	vm, err := utils.GetVirtualMachine(ctx, client, ns, vmName)
 	Expect(err).ShouldNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", ns, vmName))
+	}
 	Expect(vm.Status.UniqueID).ShouldNot(BeEmpty())
 
 	return vm.Status.UniqueID
@@ -700,6 +722,9 @@ func GetVirtualMachineMOID(ctx context.Context, client ctrlclient.Client, ns, vm
 func GetVirtualMachineZone(ctx context.Context, client ctrlclient.Client, ns, vmName string) string {
 	vm, err := utils.GetVirtualMachine(ctx, client, ns, vmName)
 	Expect(err).ShouldNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", ns, vmName))
+	}
 	Expect(vm.Status.Zone).ShouldNot(BeEmpty(), "VM %s/%s has no status.zone", ns, vmName)
 
 	return vm.Status.Zone
@@ -708,6 +733,9 @@ func GetVirtualMachineZone(ctx context.Context, client ctrlclient.Client, ns, vm
 func GetVirtualMachineIP(ctx context.Context, client ctrlclient.Client, ns, vmName string) string {
 	vm, err := utils.GetVirtualMachine(ctx, client, ns, vmName)
 	Expect(err).ShouldNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", ns, vmName))
+	}
 
 	if vm.Status.Network == nil {
 		return ""
@@ -1244,6 +1272,9 @@ func GetVirtualMachineNetworkProviderIP(ctx context.Context, config *config.E2EC
 
 		infos, err := listVDSNetworkProviderInfo(ctx, client, ns, vmName)
 		Expect(err).ToNot(HaveOccurred())
+		if len(infos) == 0 {
+			Fail(fmt.Sprintf("no net-operator NetworkInterface info for VirtualMachine %s/%s", ns, vmName))
+		}
 
 		return infos[0].IPv4
 	}
@@ -1254,6 +1285,9 @@ func GetVirtualMachineNetworkProviderIP(ctx context.Context, config *config.E2EC
 
 			infos, err := listSubnetPortProviderInfo(ctx, client, ns, vmName)
 			Expect(err).ToNot(HaveOccurred())
+			if len(infos) == 0 {
+				Fail(fmt.Sprintf("no nsx-operator SubnetPort info for VirtualMachine %s/%s", ns, vmName))
+			}
 
 			return infos[0].IPv4
 		}
@@ -1262,6 +1296,9 @@ func GetVirtualMachineNetworkProviderIP(ctx context.Context, config *config.E2EC
 
 		infos, err := listNSXVirtualNetworkIfProviderInfo(ctx, client, ns, vmName)
 		Expect(err).ToNot(HaveOccurred())
+		if len(infos) == 0 {
+			Fail(fmt.Sprintf("no NCP VirtualNetworkInterface info for VirtualMachine %s/%s", ns, vmName))
+		}
 
 		return infos[0].IPv4
 	}
@@ -1324,6 +1361,11 @@ func WaitForVMNetworkProviderInfo(ctx context.Context, config *config.E2EConfig,
 
 			res = waitForNSXVirtualNetworkIf(ctx, config, client, ns, vmName)
 		}
+	}
+
+	if len(res) == 0 {
+		Fail(fmt.Sprintf("no network provider info for VirtualMachine %s/%s (networking topology %q)",
+			ns, vmName, config.InfraConfig.NetworkingTopology))
 	}
 
 	return res

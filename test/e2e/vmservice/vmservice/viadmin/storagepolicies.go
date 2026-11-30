@@ -150,6 +150,10 @@ func logIfAllDatastoresAreVSAN(ctx context.Context, vimClient *vim25.Client) {
 	dsType := string(vimtypes.ManagedObjectTypeDatastore)
 	v, err := view.NewManager(vimClient).CreateContainerView(ctx, vimClient.ServiceContent.RootFolder, []string{dsType}, true)
 	Expect(err).ToNot(HaveOccurred())
+	if v == nil {
+		Fail("vCenter returned no container view of the datastores")
+	}
+
 	defer func() {
 		_ = v.Destroy(ctx)
 	}()

@@ -484,7 +484,9 @@ func (t *testEnv) restoreLostVM(ctx context.Context, vmName string) lostVM {
 
 	morefs, err := findVMsByName(ctx, vimClient, vmName)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(morefs).To(HaveLen(1), "expected exactly one restored vSphere VM named %s", vmName)
+	if len(morefs) != 1 {
+		Fail(fmt.Sprintf("expected exactly one restored vSphere VM named %s, found %d", vmName, len(morefs)))
+	}
 	Expect(morefs[0]).ToNot(Equal(oldMoID), "a restore to new should create a new VM")
 
 	lost.moID = morefs[0]
@@ -696,7 +698,9 @@ func (t *testEnv) destroyUnregisteredVM(ctx context.Context, vmName string) {
 func (t *testEnv) registerVM(ctx context.Context, vmMoID string) {
 	taskInfo, err := vmservice.InvokeRegisterVM(ctx, vmMoID, t.input.WCPNamespaceName, t.clusterProxy, t.input.WCPClient)
 	Expect(err).ToNot(HaveOccurred())
-	Expect(taskInfo).ToNot(BeNil())
+	if taskInfo == nil {
+		Fail(fmt.Sprintf("RegisterVM task for VM %s returned no task info", vmMoID))
+	}
 	Expect(taskInfo.Error).To(BeNil())
 	Expect(taskInfo.State).To(Equal(types.TaskInfoStateSuccess))
 }
@@ -765,6 +769,9 @@ func waitForBackupReady(
 
 	vm, err := utils.GetVirtualMachine(ctx, clusterProxy.GetClient(), ns, vmName)
 	Expect(err).ToNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found after its backup completed", ns, vmName))
+	}
 
 	return vm
 }
@@ -772,6 +779,9 @@ func waitForBackupReady(
 func setMarker(ctx context.Context, c ctrlclient.Client, vm *vmopv1.VirtualMachine, value string) {
 	latest, err := utils.GetVirtualMachine(ctx, c, vm.Namespace, vm.Name)
 	Expect(err).ToNot(HaveOccurred())
+	if latest == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", vm.Namespace, vm.Name))
+	}
 
 	base := latest.DeepCopy()
 	metav1.SetMetaDataAnnotation(&latest.ObjectMeta, restoreMarkerAnnotation, value)
@@ -838,6 +848,10 @@ func runGuestCmd(
 // findVMsByName returns the managed object IDs of all vSphere VMs with the
 // given name. Test VM names carry a random suffix, so a match is the VM.
 func findVMsByName(ctx context.Context, c *vim25.Client, name string) ([]string, error) {
+	if c == nil {
+		return nil, fmt.Errorf("no vSphere client to look up VM %q by name", name)
+	}
+
 	m := view.NewManager(c)
 
 	v, err := m.CreateContainerView(ctx, c.ServiceContent.RootFolder, []string{"VirtualMachine"}, true)

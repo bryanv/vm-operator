@@ -4346,6 +4346,9 @@ func vcNow(ctx context.Context, c *vim25.Client) time.Time {
 
 	t, err := methods.GetCurrentTime(ctx, c)
 	Expect(err).NotTo(HaveOccurred(), "failed to get the vCenter time")
+	if t == nil {
+		Fail("vCenter returned no current time")
+	}
 
 	return *t
 }
@@ -4696,6 +4699,10 @@ func vmStamp(
 
 	vm, err := utils.GetVirtualMachine(ctx, c, namespace, name)
 	Expect(err).NotTo(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", namespace, name))
+	}
+
 	v, ok := vm.Annotations[pkgconst.ApplyPowerStateTimeAnnotation]
 
 	return v, ok
@@ -4815,6 +4822,10 @@ func groupMemberPowerStateSynced(
 
 	g, err := utils.GetVirtualMachineGroup(ctx, c, namespace, groupName)
 	Expect(err).NotTo(HaveOccurred())
+	if g == nil {
+		Fail(fmt.Sprintf("VirtualMachineGroup %s/%s was not found", namespace, groupName))
+	}
+
 	for i := range g.Status.Members {
 		m := &g.Status.Members[i]
 		if m.Name == memberName && m.Kind == memberKind {
@@ -5613,6 +5624,12 @@ func expectConfiguredAffinityPolicy(
 	entries, err := wcpClient.ListComputePolicyTagUsage(namespace, attachedTagName)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(entries).To(HaveLen(1), "expected one policy for VM tag %s/%s", namespace, attachedTagName)
+	if len(entries) != 1 {
+		// A failed gomega assertion above panics, so this is only a safety net
+		// for the index below: bail out and let Eventually retry.
+		return
+	}
+
 	entry := entries[0]
 	g.Expect(entry.Policy).NotTo(BeEmpty())
 	g.Expect(entry.Tag).NotTo(BeEmpty())

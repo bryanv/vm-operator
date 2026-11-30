@@ -412,6 +412,9 @@ func verifyComputePolicyCapability(
 
 	tag, err := tagManager.GetTag(ctx, vmTagID)
 	Expect(err).ToNot(HaveOccurred(), "failed to get vSphere tag %q", vmTagID)
+	if tag == nil {
+		Fail(fmt.Sprintf("vSphere tag %q was not found", vmTagID))
+	}
 
 	category, err := tagManager.GetCategory(ctx, tag.CategoryID)
 	Expect(err).ToNot(HaveOccurred(), "failed to get vSphere tag category %q", tag.CategoryID)

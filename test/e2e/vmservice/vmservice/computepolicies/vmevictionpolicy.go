@@ -1149,6 +1149,9 @@ func getVMMoRef(
 
 	vm, err := utils.GetVirtualMachine(ctx, svClusterClient, namespace, vmName)
 	Expect(err).ToNot(HaveOccurred(), "failed to get K8s VM CR")
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", namespace, vmName))
+	}
 
 	return vimtypes.ManagedObjectReference{Type: "VirtualMachine", Value: vm.Status.UniqueID}
 }
@@ -1308,6 +1311,9 @@ func removeVMHostAffinityRule(
 
 	config, err := cluster.Configuration(ctx)
 	Expect(err).ToNot(HaveOccurred(), "failed to fetch cluster configuration")
+	if config == nil {
+		Fail("the cluster returned no configuration to look up the affinity rule in")
+	}
 
 	var ruleKey int32
 	var ruleFound bool
@@ -1370,6 +1376,9 @@ func enterHostMaintenanceMode(
 	Expect(err).ToNot(HaveOccurred(), "failed to start EnterMaintenanceMode task for host %q", hostMoRef.Value)
 
 	intervals := input.Config.GetIntervals("default", "wait-maintenance-mode")
+	if len(intervals) == 0 {
+		Fail(`the e2e config is missing the "default/wait-maintenance-mode" interval`)
+	}
 	timeout, err := time.ParseDuration(intervals[0].(string))
 	Expect(err).ToNot(HaveOccurred(), "failed to parse enter-maintenance-mode timeout interval %q", intervals[0])
 

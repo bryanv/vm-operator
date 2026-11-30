@@ -6,6 +6,7 @@ package backuprestore
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -96,7 +97,9 @@ func verifyRegisterVMAlarm(
 
 	taskInfo, err := vmservice.InvokeRegisterVM(ctx, moID, ns, t.clusterProxy, t.input.WCPClient)
 	Expect(err).To(HaveOccurred())
-	Expect(taskInfo).ToNot(BeNil())
+	if taskInfo == nil {
+		Fail(fmt.Sprintf("RegisterVM task for VM %s returned no task info", moID))
+	}
 	Expect(taskInfo.Error).ToNot(BeNil())
 	Expect(taskInfo.State).To(Equal(types.TaskInfoStateError))
 
@@ -111,11 +114,19 @@ func verifyRegisterVMAlarm(
 	}, t.config.GetIntervals("default", "wait-registervm-event")...).Should(Succeed(), "timed out waiting for the RegisterVM failure event")
 
 	state := triggeredRegisterVMAlarm(ctx, c, vmRef)
-	Expect(state).ToNot(BeNil())
+	if state == nil {
+		Fail(fmt.Sprintf("the RegisterVM alarm is not triggered for VM %s", moID))
+	}
+
+	failures := events[registerVMEventFailure]
+	if len(failures) == 0 {
+		Fail(fmt.Sprintf("no %s event was recorded for VM %s", registerVMEventFailure, moID))
+	}
+
 	Expect(state.OverallStatus).To(Equal(types.ManagedEntityStatusYellow))
 	Expect(state.Event).ToNot(BeNil())
 	Expect(state.Event.(*types.EventEx).EventTypeId).To(Equal(registerVMEventFailure))
-	Expect(state.EventKey).To(Equal(events[registerVMEventFailure][0].Key))
+	Expect(state.EventKey).To(Equal(failures[0].Key))
 
 	By("Restore the original VM resource and register the VM again")
 	setVMResourceYAML(ctx, c, vmRef, resourceYAML)
@@ -136,6 +147,10 @@ func verifyRegisterVMAlarm(
 // newRegisterVMEvents reads the events the collector has not returned yet,
 // grouped by event type.
 func newRegisterVMEvents(ctx context.Context, collector *event.HistoryCollector, wcpAlarm *mo.Alarm) map[string][]types.EventEx {
+	if collector == nil {
+		Fail("no event collector to read the RegisterVM events from")
+	}
+
 	events := map[string][]types.EventEx{}
 
 	for {

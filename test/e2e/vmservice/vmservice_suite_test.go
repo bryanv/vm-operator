@@ -150,34 +150,34 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 
 	By("Setting up supervisor cluster proxy")
 
-	kubeconfigPath := config.InfraConfig.KubeconfigPath
+	kubeconfigPath := suiteConfig().InfraConfig.KubeconfigPath
 	svClusterProxy = setupSupervisorClusterProxy(kubeconfigPath, scheme)
 	Expect(svClusterProxy).ToNot(BeNil(), "svClusterProxy can't be nil when calling %s test suite", testSuiteName)
 
 	By("Setting up cluster role bindings for e2e tests")
 
-	vmsvcClusterProxy := svClusterProxy.(*common.VMServiceClusterProxy)
+	vmsvcClusterProxy := supervisorProxy().(*common.VMServiceClusterProxy)
 	err := vmservice.SetupClusterRoleBindings(vmsvcClusterProxy)
 	Expect(err).ToNot(HaveOccurred(), "failed to setup cluster role bindings")
 
 	ctx := context.TODO()
 	By("Loading Supervisor capabilities for this suite")
-	config.SupervisorCapabilities, err = common.LoadSupervisorCapabilities(ctx, vmsvcClusterProxy)
+	suiteConfig().SupervisorCapabilities, err = common.LoadSupervisorCapabilities(ctx, vmsvcClusterProxy)
 	Expect(err).NotTo(HaveOccurred(), "failed to load Supervisor capabilities")
 
 	By("Creating a new WCP namespace associated with the default storage class, VM class, and vmservice content library")
 
 	By("Creating the VM Service content library")
 	// Create the VM Service content library if it doesn't exist
-	subscriptionURL := config.InfraConfig.ManagementClusterConfig.Resources.ContentLibrarySubscriptionURL
+	subscriptionURL := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.ContentLibrarySubscriptionURL
 	Expect(subscriptionURL).ToNot(BeEmpty(), "contentLibrarySubscriptionURL is not set in %s", configFilePath)
 	vmservice.EnsureVMServiceContentLibrary(ctx, wcpClient, subscriptionURL)
 
-	vmClassName := config.InfraConfig.ManagementClusterConfig.Resources.VMClassName
-	storageClassName := config.InfraConfig.ManagementClusterConfig.Resources.StorageClassName
+	vmClassName := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.VMClassName
+	storageClassName := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.StorageClassName
 
 	if wcpNamespaceName == "" {
-		wcpNamespaceName = config.GetVariable("E2ENamespace")
+		wcpNamespaceName = suiteConfig().GetVariable("E2ENamespace")
 	}
 
 	if wcpNamespaceName == "" {
@@ -200,31 +200,31 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 
 	podVMOnStretchedSupervisorEnabled := utils.IsFssEnabled(
 		ctx,
-		svClusterProxy.GetClient(),
-		config.GetVariable("VMOPNamespace"),
-		config.GetVariable("VMOPDeploymentName"),
-		config.GetVariable("VMOPManagerCommand"),
-		config.GetVariable("EnvFSSPodVMOnStretchedSupervisor"),
+		supervisorProxy().GetClient(),
+		suiteConfig().GetVariable("VMOPNamespace"),
+		suiteConfig().GetVariable("VMOPDeploymentName"),
+		suiteConfig().GetVariable("VMOPManagerCommand"),
+		suiteConfig().GetVariable("EnvFSSPodVMOnStretchedSupervisor"),
 	)
-	utils.EnsureStorageClassInNamespace(ctx, svClusterProxy.GetClient(),
+	utils.EnsureStorageClassInNamespace(ctx, supervisorProxy().GetClient(),
 		wcpNamespaceName, storageClassName, podVMOnStretchedSupervisorEnabled,
-		*config)
+		*suiteConfig())
 
 	By("Ensure the VM Class is available in the WCP namespace")
 	Expect(vmservice.EnsureVMClassPresent(wcpClient, vmClassName)).To(Succeed())
 	Expect(vmservice.EnsureNamespaceHasAccess(wcpClient, vmClassName, wcpNamespaceName)).To(Succeed())
 
 	By("Ensure encryption key providers are configured for encryption tests")
-	vmserviceutils.EnsureEncryptionKeyProviders(ctx, svClusterProxy)
+	vmserviceutils.EnsureEncryptionKeyProviders(ctx, supervisorProxy())
 
 	if os.Getenv("RUN_CANONICAL_TEST") == runCanonicalTestEnvValue {
 		// Deploy an Ubuntu VM for verifying Canonical image
 		By("Ensure the Canonical Ubuntu image is available in the WCP namespace")
 
-		ubuntuImageDisplayName := config.InfraConfig.ManagementClusterConfig.Resources.UbuntuImageDisplayName
+		ubuntuImageDisplayName := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.UbuntuImageDisplayName
 		Expect(ubuntuImageDisplayName).ToNot(BeEmpty(), "ubuntuImageDisplayName is not set in %s", configFilePath)
 
-		ubuntuVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &config.Config, svClusterProxy.GetClient(), wcpNamespaceName, ubuntuImageDisplayName)
+		ubuntuVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &suiteConfig().Config, supervisorProxy().GetClient(), wcpNamespaceName, ubuntuImageDisplayName)
 
 		By("Deploying an Canonical Ubuntu VM under the common WCP namespace to make it available for all test specs")
 		// We only deploy the VM here and not block to wait for it to be ready.
@@ -234,11 +234,11 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 		// Deploy a Photon VM
 		By("Ensure the Photon image is available in the WCP namespace")
 
-		photonImageDisplayName := config.InfraConfig.ManagementClusterConfig.Resources.PhotonImageDisplayName
-		photonVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &config.Config, svClusterProxy.GetClient(), wcpNamespaceName, photonImageDisplayName)
+		photonImageDisplayName := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.PhotonImageDisplayName
+		photonVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &suiteConfig().Config, supervisorProxy().GetClient(), wcpNamespaceName, photonImageDisplayName)
 
 		By("Waiting for Photon image content to be fully downloaded")
-		vmoperator.WaitForOVFVirtualMachineImageReady(ctx, &config.Config, svClusterProxy.GetClient(), wcpNamespaceName, photonVMIName)
+		vmoperator.WaitForOVFVirtualMachineImageReady(ctx, &suiteConfig().Config, supervisorProxy().GetClient(), wcpNamespaceName, photonVMIName)
 
 		By("Deploying a Photon VM under the common WCP namespace to make it available for all test specs")
 
@@ -252,11 +252,11 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 			// The actual verification will be done in vm_guestcustomization spec.
 			By("Get the Windows VMI name from the image display name")
 
-			windowsImageDisplayName := config.InfraConfig.ManagementClusterConfig.Resources.WindowsImageDisplayName
-			windowsVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &config.Config, svClusterProxy.GetClient(), wcpNamespaceName, windowsImageDisplayName)
+			windowsImageDisplayName := suiteConfig().InfraConfig.ManagementClusterConfig.Resources.WindowsImageDisplayName
+			windowsVMIName := vmoperator.WaitForVirtualMachineImageName(ctx, &suiteConfig().Config, supervisorProxy().GetClient(), wcpNamespaceName, windowsImageDisplayName)
 
 			By("Waiting for Windows image content to be fully downloaded")
-			vmoperator.WaitForOVFVirtualMachineImageReady(ctx, &config.Config, svClusterProxy.GetClient(), wcpNamespaceName, windowsVMIName, "windows-sysprep")
+			vmoperator.WaitForOVFVirtualMachineImageReady(ctx, &suiteConfig().Config, supervisorProxy().GetClient(), wcpNamespaceName, windowsVMIName, "windows-sysprep")
 
 			By("Deploying a Windows VM with the minimal Sysprep config")
 			// Keep Windows VM name under 15 chars so hostName inherited from vmName can adhere to
@@ -271,20 +271,20 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 	}
 
 	// Deploy a jumpbox PodVM in the WCP namespace to be used across multiple tests in NSX setup.
-	if config.InfraConfig.NetworkingTopology == consts.NSX {
+	if suiteConfig().InfraConfig.NetworkingTopology == consts.NSX {
 		By("Deploying a jumpbox PodVM in the WCP namespace")
 		deployJumpboxPodVM(ctx)
 	}
 
 	// If this is a stretch supervisor cluster and namespace scoped zone is introduced (>= VC 9.0), bind zones with supervisor.
 	// By default, zone-1 is already bound.
-	workloadIsolationFSSEnabled = utils.IsFssEnabled(ctx, svClusterProxy.GetClient(),
-		config.GetVariable("VMOPNamespace"), config.GetVariable("VMOPDeploymentName"),
-		config.GetVariable("VMOPManagerCommand"), config.GetVariable("EnvWorkloadIsolation"))
+	workloadIsolationFSSEnabled = utils.IsFssEnabled(ctx, supervisorProxy().GetClient(),
+		suiteConfig().GetVariable("VMOPNamespace"), suiteConfig().GetVariable("VMOPDeploymentName"),
+		suiteConfig().GetVariable("VMOPManagerCommand"), suiteConfig().GetVariable("EnvWorkloadIsolation"))
 
 	if workloadIsolationFSSEnabled && os.Getenv("STRETCHED_SUPERVISOR") == "true" {
 		supervisorID := vcenter.GetSupervisorIDFromKubeconfig(ctx, kubeconfigPath)
-		err := svClusterProxy.CreateMissingZoneBindingsWithSupervisor(supervisorID, []string{"zone-2", "zone-3"})
+		err := supervisorProxy().CreateMissingZoneBindingsWithSupervisor(supervisorID, []string{"zone-2", "zone-3"})
 		Expect(err).ToNot(HaveOccurred(), "failed to update zone bindings with supervisor")
 	}
 
@@ -302,7 +302,7 @@ var _ = SynchronizedAfterSuite(func() {
 }, func() {
 	// Clean up cluster role bindings (best effort)
 	if svClusterProxy != nil && !skipCleanup {
-		vmsvcClusterProxy := svClusterProxy.(*common.VMServiceClusterProxy)
+		vmsvcClusterProxy := supervisorProxy().(*common.VMServiceClusterProxy)
 
 		err := vmservice.CleanupClusterRoleBindings(vmsvcClusterProxy)
 		if err != nil {
@@ -314,15 +314,15 @@ var _ = SynchronizedAfterSuite(func() {
 	if !CurrentSpecReport().Failed() &&
 		svClusterProxy != nil &&
 		wcpNamespaceCtx.GetNamespace() != nil {
-		svClusterProxy.DeleteWCPNamespace(wcpNamespaceCtx)
+		supervisorProxy().DeleteWCPNamespace(wcpNamespaceCtx)
 	}
 
 	if workloadIsolationFSSEnabled &&
 		os.Getenv("STRETCHED_SUPERVISOR") == "true" &&
 		svClusterProxy != nil {
-		kubeconfigPath := config.InfraConfig.KubeconfigPath
+		kubeconfigPath := suiteConfig().InfraConfig.KubeconfigPath
 		supervisorID := vcenter.GetSupervisorIDFromKubeconfig(context.Background(), kubeconfigPath)
-		currentZoneList, err := svClusterProxy.GetZonesBoundWithSupervisor(supervisorID)
+		currentZoneList, err := supervisorProxy().GetZonesBoundWithSupervisor(supervisorID)
 		Expect(err).ToNot(HaveOccurred(), "failed to get zones bound with Supervisor")
 
 		var zonesToDelete []string
@@ -335,12 +335,38 @@ var _ = SynchronizedAfterSuite(func() {
 			}
 		}
 
-		err = svClusterProxy.DeleteZoneBindingsWithSupervisor(supervisorID, zonesToDelete)
+		err = supervisorProxy().DeleteZoneBindingsWithSupervisor(supervisorID, zonesToDelete)
 		if err != nil && !strings.Contains(err.Error(), "are not bound to the Supervisor") {
 			Expect(err).NotTo(HaveOccurred(), "failed to delete zone bindings with supervisor")
 		}
 	}
 })
+
+// suiteConfig returns the e2e config loaded by SynchronizedBeforeSuite. It
+// fails the running spec when the suite setup has not loaded it yet, so the
+// many helpers that read it can assume a non-nil config.
+func suiteConfig() *e2eConfig.E2EConfig {
+	GinkgoHelper()
+
+	if config == nil {
+		Fail("the e2e config is not loaded; the suite setup did not complete")
+	}
+
+	return config
+}
+
+// supervisorProxy returns the supervisor cluster proxy created by
+// SynchronizedBeforeSuite. It fails the running spec when the suite setup has
+// not created one yet, so the many helpers that use it can assume non-nil.
+func supervisorProxy() wcpframework.WCPClusterProxyInterface {
+	GinkgoHelper()
+
+	if svClusterProxy == nil {
+		Fail("the supervisor cluster proxy is not set; the suite setup did not complete")
+	}
+
+	return svClusterProxy
+}
 
 // setupSupervisorClusterProxy creates a WCPClusterProxyInterface instance with kubeconfig and runtime scheme.
 func setupSupervisorClusterProxy(kubeconfigPath string, sc *runtime.Scheme) wcpframework.WCPClusterProxyInterface {
@@ -357,7 +383,7 @@ func setupSupervisorClusterProxy(kubeconfigPath string, sc *runtime.Scheme) wcpf
 func createWCPNamespaceCtx(ctx context.Context, name, clName, vmClassName, storageClassName string) wcpframework.NamespaceContext {
 	clID := vmservice.GetContentLibraryUUIDByName(clName, wcpClient)
 	vmsvcSpecs := wcp.NewVMServiceSpecDetails([]string{vmClassName}, []string{clID})
-	wcpNamespaceCtx, err := svClusterProxy.CreateWCPNamespace(ctx, config, vmsvcSpecs, storageClassName, name, artifactFolder)
+	wcpNamespaceCtx, err := supervisorProxy().CreateWCPNamespace(ctx, suiteConfig(), vmsvcSpecs, storageClassName, name, artifactFolder)
 	Expect(err).ToNot(HaveOccurred(), "Failed to create the test WCP namespace")
 
 	return wcpNamespaceCtx
@@ -372,7 +398,7 @@ func deferCleanupSuiteVM(client ctrlclient.Client, ns, vmName string) {
 	GinkgoHelper()
 
 	vmoperator.DeferCleanupWithDumpOnFailure(func(ctx context.Context) {
-		vmoperator.DeleteVirtualMachineAndWait(ctx, config, client, ns, vmName)
+		vmoperator.DeleteVirtualMachineAndWait(ctx, suiteConfig(), client, ns, vmName)
 	})
 }
 
@@ -387,20 +413,20 @@ func deployWindowsVMWithSysprep(ctx context.Context, ns, vmName, vmiName string)
 	// Check if the secret already exists.
 	secretObj := corev1.Secret{}
 
-	err := svClusterProxy.GetClient().Get(ctx,
+	err := supervisorProxy().GetClient().Get(ctx,
 		types.NamespacedName{Namespace: ns, Name: secretName}, &secretObj)
 	if err == nil {
 		return
 	}
 
 	secretToCreate := manifestbuilders.SysprepSecret(secret)
-	Expect(svClusterProxy.GetClient().Create(ctx, secretToCreate)).To(Succeed(), "failed to create the Secret with Sysprep data")
+	Expect(supervisorProxy().GetClient().Create(ctx, secretToCreate)).To(Succeed(), "failed to create the Secret with Sysprep data")
 
 	vmToCreate := &vmopv1a1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: ns},
 		Spec: vmopv1a1.VirtualMachineSpec{
-			ClassName:    config.InfraConfig.ManagementClusterConfig.Resources.VMClassName,
-			StorageClass: config.InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
+			ClassName:    suiteConfig().InfraConfig.ManagementClusterConfig.Resources.VMClassName,
+			StorageClass: suiteConfig().InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
 			ImageName:    vmiName,
 			PowerState:   vmopv1a1.VirtualMachinePoweredOn,
 			PowerOffMode: "Hard",
@@ -410,8 +436,8 @@ func deployWindowsVMWithSysprep(ctx context.Context, ns, vmName, vmiName string)
 			},
 		},
 	}
-	deferCleanupSuiteVM(svClusterProxy.GetClient(), ns, vmName)
-	Expect(svClusterProxy.GetClient().Create(ctx, vmToCreate)).To(Succeed(), "failed to create Windows VM")
+	deferCleanupSuiteVM(supervisorProxy().GetClient(), ns, vmName)
+	Expect(supervisorProxy().GetClient().Create(ctx, vmToCreate)).To(Succeed(), "failed to create Windows VM")
 }
 
 // deployWindowsVMWithInlineSysprep deploys a Windows VM whose Sysprep answer
@@ -419,7 +445,7 @@ func deployWindowsVMWithSysprep(ctx context.Context, ns, vmName, vmiName string)
 // a Secret referenced through rawSysprep (see deployWindowsVMWithSysprep).
 // This exercises the v1alpha2 API and the inline-Sysprep-data path.
 func deployWindowsVMWithInlineSysprep(ctx context.Context, ns, vmName, vmiName string) {
-	client := svClusterProxy.GetClient()
+	client := supervisorProxy().GetClient()
 
 	secretName := "inline-sysprep-data"
 	secret := manifestbuilders.InlineSysprepSecret(manifestbuilders.Secret{
@@ -433,8 +459,8 @@ func deployWindowsVMWithInlineSysprep(ctx context.Context, ns, vmName, vmiName s
 	vmToCreate := &vmopv1a2.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: ns},
 		Spec: vmopv1a2.VirtualMachineSpec{
-			ClassName:    config.InfraConfig.ManagementClusterConfig.Resources.VMClassName,
-			StorageClass: config.InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
+			ClassName:    suiteConfig().InfraConfig.ManagementClusterConfig.Resources.VMClassName,
+			StorageClass: suiteConfig().InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
 			ImageName:    vmiName,
 			PowerState:   vmopv1a2.VirtualMachinePowerStateOn,
 			PowerOffMode: vmopv1a2.VirtualMachinePowerOpModeHard,
@@ -486,20 +512,20 @@ func deployVMWithCloudInit(ctx context.Context, ns, vmName, vmiName string) {
 	// Check if the secret already exists.
 	secretObj := corev1.Secret{}
 
-	err := svClusterProxy.GetClient().Get(ctx,
+	err := supervisorProxy().GetClient().Get(ctx,
 		types.NamespacedName{Namespace: ns, Name: secretName}, &secretObj)
 	if err == nil {
 		return
 	}
 
 	secretToCreate := manifestbuilders.CloudConfigSecret(secret)
-	Expect(svClusterProxy.GetClient().Create(ctx, secretToCreate)).To(Succeed(), "failed to create the Secret with cloud-config data")
+	Expect(supervisorProxy().GetClient().Create(ctx, secretToCreate)).To(Succeed(), "failed to create the Secret with cloud-config data")
 
 	vmToCreate := &vmopv1a1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: ns},
 		Spec: vmopv1a1.VirtualMachineSpec{
-			ClassName:    config.InfraConfig.ManagementClusterConfig.Resources.VMClassName,
-			StorageClass: config.InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
+			ClassName:    suiteConfig().InfraConfig.ManagementClusterConfig.Resources.VMClassName,
+			StorageClass: suiteConfig().InfraConfig.ManagementClusterConfig.Resources.StorageClassName,
 			ImageName:    vmiName,
 			PowerState:   vmopv1a1.VirtualMachinePoweredOn,
 			VmMetadata: &vmopv1a1.VirtualMachineMetadata{
@@ -509,7 +535,7 @@ func deployVMWithCloudInit(ctx context.Context, ns, vmName, vmiName string) {
 		},
 	}
 
-	Expect(svClusterProxy.GetClient().Create(ctx, vmToCreate)).To(Succeed(), "failed to create VM")
+	Expect(supervisorProxy().GetClient().Create(ctx, vmToCreate)).To(Succeed(), "failed to create VM")
 }
 
 func deployJumpboxPodVM(ctx context.Context) {
@@ -521,6 +547,6 @@ func deployJumpboxPodVM(ctx context.Context) {
 	Expect(err).NotTo(HaveOccurred(), "failed to build jumpbox pod template due to %v", err)
 	Expect(podVMYamlTemplate).NotTo(BeEmpty())
 
-	vmsvcClusterProxy := svClusterProxy.(*common.VMServiceClusterProxy)
+	vmsvcClusterProxy := supervisorProxy().(*common.VMServiceClusterProxy)
 	Expect(vmsvcClusterProxy.ApplyWithArgs(ctx, podVMYamlTemplate)).To(Succeed(), "failed to create jumpbox PodVM")
 }

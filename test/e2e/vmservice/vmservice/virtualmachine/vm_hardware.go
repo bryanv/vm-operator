@@ -440,7 +440,12 @@ func extendedBootDiskCapacity(
 
 // isLinkedClone returns true if the disk has a parent.
 func isLinkedClone(disk *vimtypes.VirtualDisk) bool {
+	if disk == nil {
+		return false
+	}
+
 	b, ok := disk.Backing.(*vimtypes.VirtualDiskFlatVer2BackingInfo)
+
 	return ok && b.Parent != nil
 }
 
@@ -622,6 +627,10 @@ func (b *bootDiskCapacityVM) createVMWithCapacitySetDuringSnapshot(ctx context.C
 
 	vm, err := utils.GetVirtualMachine(ctx, b.client, b.namespace, b.name)
 	Expect(err).NotTo(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", b.namespace, b.name))
+	}
+
 	if !isLinkedClone(b.vCenterBootDisk(Default, ctx, vm)) {
 		Skip("the boot disk is not a linked clone, Fast Deploy is not used")
 	}
@@ -704,6 +713,9 @@ func findMultiDiskImage(
 
 	images, err := utils.ListVirtualMachineImagesWithOptions(ctx, client, []ctrlclient.ListOption{ctrlclient.InNamespace(ns)})
 	Expect(err).NotTo(HaveOccurred())
+	if images == nil {
+		Fail(fmt.Sprintf("no VirtualMachineImage list was returned for namespace %s", ns))
+	}
 
 	for _, img := range images.Items {
 		if len(img.Status.Disks) > 1 {

@@ -6,6 +6,7 @@ package environmentbrowser
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -381,6 +382,9 @@ func queryRealConfigTarget(ctx context.Context, vCenterClient *vim25.Client, clu
 
 	envBrowser, err := ccr.EnvironmentBrowser(ctx)
 	Expect(err).ToNot(HaveOccurred(), "failed to get environment browser for cluster %q", clusterMoID)
+	if envBrowser == nil {
+		Fail(fmt.Sprintf("no environment browser for cluster %q", clusterMoID))
+	}
 
 	realCT, err := envBrowser.QueryConfigTarget(ctx, nil)
 	Expect(err).ToNot(HaveOccurred(), "failed to query config target for cluster %q", clusterMoID)

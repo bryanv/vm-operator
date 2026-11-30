@@ -271,14 +271,20 @@ func CreateSpecCustomizedVMClass(className string, cpuCount, memoryMB int, descr
 
 // CreateSpecInstanceStorageSmall creates the instance volume VM class spec.
 func CreateSpecInstanceStorageSmall(params ...any) wcp.VMClassSpec {
-	Expect(params).ToNot(BeEmpty())
+	if len(params) == 0 {
+		Fail("CreateSpecInstanceStorageSmall requires the instance-storage policy name as its first parameter")
+		return wcp.VMClassSpec{}
+	}
+
+	storagePolicy, ok := params[0].(string)
+	Expect(ok).To(BeTrue(), "instance-storage policy parameter must be a string, got %T", params[0])
 
 	return wcp.VMClassSpec{
 		ID:       VMClassInstanceStorage,
 		CPUCount: new(2),
 		MemoryMB: new(4096),
 		InstanceStorage: wcp.InstanceStorage{
-			StoragePolicy: params[0].(string),
+			StoragePolicy: storagePolicy,
 			Volumes: []wcp.InstanceStorageVolume{
 				{
 					Size: 2048,
@@ -603,7 +609,9 @@ func VerifyVMInZone(ctx context.Context, config *config.E2EConfig, svClusterClie
 func CreateLocalContentLibrary(clName string, wcpClient wcp.WorkloadManagementAPI) string {
 	datastores, err := wcpClient.ListDatastores()
 	Expect(err).NotTo(HaveOccurred(), "failed to list datastores")
-	Expect(datastores).NotTo(BeEmpty(), "no datastores found")
+	if len(datastores) == 0 {
+		Fail("no datastores found to back the new local content library")
+	}
 
 	// Choose the first datastore we see.
 	dsForCL := datastores[0]
@@ -640,6 +648,10 @@ func GetK8sContentLibraryNameByUUID(ctx context.Context, config *config.E2EConfi
 
 // GetContentLibraryUUIDByName returns the content library UUID by a given name.
 func GetContentLibraryUUIDByName(clName string, wcpClient wcp.WorkloadManagementAPI) string {
+	if wcpClient == nil {
+		Fail("the WCP WorkloadManagementAPI client is nil; suite setup did not complete")
+	}
+
 	libraries, err := wcpClient.ListContentLibraries()
 	Expect(err).NotTo(HaveOccurred())
 	vmserviceCLID, err := wcpClient.FetchContentLibraryIDByName(clName, libraries)
@@ -734,7 +746,9 @@ func VerifyLoginAndRunCmdsInVDSSetup(config *config.E2EConfig, vmIP string, cmds
 
 	gatewayCmdRunner, err := e2essh.NewSSHCommandRunner(gatewayVMIP, consts.SshPort, testbed.GatewayUsername, []ssh.AuthMethod{ssh.Password(testbed.GatewayPassword)})
 	Expect(err).NotTo(HaveOccurred())
-	Expect(gatewayCmdRunner).NotTo(BeNil())
+	if gatewayCmdRunner == nil {
+		Fail(fmt.Sprintf("no SSH command runner for the gateway VM %s", gatewayVMIP))
+	}
 	defer func() { _ = gatewayCmdRunner.Close() }()
 
 	findTCPForwardingEntity := fmt.Sprintf("line=$(sed -n '/%s/=' %s | tail -1)", consts.AllowTCPForwardingKey, consts.SshdConfig)
@@ -758,6 +772,10 @@ func VerifyLoginAndRunCmdsInVDSSetup(config *config.E2EConfig, vmIP string, cmds
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(cmdRunner).ToNot(BeNil())
 	}, config.GetIntervals("default", "login-retry-timeout")...).Should(Succeed(), "ssh login to VM did not succeed in time.")
+
+	if cmdRunner == nil {
+		Fail(fmt.Sprintf("no SSH command runner for VM %s", vmIP))
+	}
 
 	defer func() { _ = cmdRunner.Close() }()
 
@@ -945,6 +963,9 @@ func UnregisterPVCVolumes(
 
 	adminClient, err := adminProxy.GetAdminClient()
 	Expect(err).ToNot(HaveOccurred(), "failed to get admin client for CnsUnregisterVolume creation")
+	if adminClient == nil {
+		Fail("no admin client for CnsUnregisterVolume creation")
+	}
 
 	// Create CnsUnregisterVolume resource for each PVC
 	for _, pvcName := range pvcNames {
@@ -1119,6 +1140,9 @@ func VerifyPostRegisterVM(
 
 	vm, err := utils.GetVirtualMachine(ctx, svClusterClient, vmNamespace, vmName)
 	Expect(err).ToNot(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found after RegisterVM", vmNamespace, vmName))
+	}
 
 	By("Restored VM must have expected number of restored volumes")
 
@@ -1185,7 +1209,9 @@ func VerifyRegisterVMOnlyClassicDisk(
 
 	By("Verify task state is success")
 	Expect(err).ToNot(HaveOccurred())
-	Expect(taskInfo).ToNot(BeNil())
+	if taskInfo == nil {
+		Fail(fmt.Sprintf("RegisterVM task for VM %s returned no task info", vmMoID))
+	}
 	Expect(taskInfo.Error).To(BeNil())
 	Expect(taskInfo.State).To(Equal(types.TaskInfoStateSuccess))
 
@@ -1329,6 +1355,9 @@ func CreateSnapshotInVC(
 
 	vm, err := utils.GetVirtualMachine(ctx, clusterProxy.GetClient(), vmNamespace, vmName)
 	Expect(err).NotTo(HaveOccurred())
+	if vm == nil {
+		Fail(fmt.Sprintf("VirtualMachine %s/%s was not found", vmNamespace, vmName))
+	}
 
 	vmMoID := vm.Status.UniqueID
 	vmMoRef := types.ManagedObjectReference{Type: "VirtualMachine", Value: vmMoID}

@@ -430,6 +430,9 @@ func namespaceVSphereEntities(
 ) (folderMoID string, poolMoIDs, clusterMoIDs []string) {
 	zones, err := utils.ListZonesByNamespace(ctx, client, namespace)
 	Expect(err).ToNot(HaveOccurred(), "failed to list Zones for namespace %s", namespace)
+	if zones == nil {
+		Fail(fmt.Sprintf("no Zone list was returned for namespace %s", namespace))
+	}
 
 	for _, zone := range zones.Items {
 		if folderMoID == "" {

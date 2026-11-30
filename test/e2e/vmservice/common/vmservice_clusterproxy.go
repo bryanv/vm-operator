@@ -261,7 +261,16 @@ func (p *VMServiceClusterProxy) NewAdminClusterProxy(ctx context.Context) (*VMSe
 // admin identity. Like GetClient, the returned client retries on transient
 // connectivity errors; see framework.NewRetryableClient.
 func (p *VMServiceClusterProxy) GetAdminClient() (client.Client, error) {
+	if p == nil {
+		return nil, fmt.Errorf("nil admin cluster proxy")
+	}
+
+	// The REST config comes from the embedded cluster proxy, which returns nil
+	// when it cannot load the kubeconfig.
 	config := p.GetRESTConfig()
+	if config == nil {
+		return nil, fmt.Errorf("no REST config for the admin cluster proxy")
+	}
 
 	// We replace 127.0.0.1 in admin.conf, but API server IP used may not be
 	// one of the certificate IP SANs, causing TLS verify to fail.

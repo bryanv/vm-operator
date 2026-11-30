@@ -148,10 +148,15 @@ func ImportBrownfieldVM(input ImportBrownfieldVMInput) BrownfieldVMResult {
 	finder := find.NewFinder(input.VCenterAdminClient, false)
 	ccr, err := finder.ClusterComputeResource(ctx, input.ClusterMoID)
 	Expect(err).ToNot(HaveOccurred(), "Failed to get cluster compute resource")
+	if ccr == nil {
+		Fail(fmt.Sprintf("cluster compute resource %q was not found", input.ClusterMoID))
+	}
 
 	datastores, err := ccr.Datastores(ctx)
 	Expect(err).ToNot(HaveOccurred(), "Failed to get datastores")
-	Expect(datastores).ToNot(BeEmpty(), "Expected at least one datastore in the cluster")
+	if len(datastores) == 0 {
+		Fail(fmt.Sprintf("cluster compute resource %q has no datastores", input.ClusterMoID))
+	}
 
 	var datastore *object.Datastore
 
@@ -177,6 +182,9 @@ func ImportBrownfieldVM(input ImportBrownfieldVMInput) BrownfieldVMResult {
 
 	resourcePool, err := ccr.ResourcePool(ctx)
 	Expect(err).ToNot(HaveOccurred(), "Failed to get cluster resource pool")
+	if resourcePool == nil {
+		Fail(fmt.Sprintf("cluster compute resource %q has no resource pool", input.ClusterMoID))
+	}
 
 	By(fmt.Sprintf("Deploying brownfield VM %s from content library item %s",
 		input.BrownfieldVMName, libraryItemID))
@@ -198,7 +206,9 @@ func ImportBrownfieldVM(input ImportBrownfieldVMInput) BrownfieldVMResult {
 
 	deployedVMRef, err := vcenterManager.DeployLibraryItem(ctx, libraryItemID, deploySpec)
 	Expect(err).ToNot(HaveOccurred(), "Failed to deploy VM from content library")
-	Expect(deployedVMRef).ToNot(BeNil(), "Deployed VM reference is nil")
+	if deployedVMRef == nil {
+		Fail(fmt.Sprintf("deploying content library item %q returned no VM reference", libraryItemID))
+	}
 
 	brownfieldVMMoID := deployedVMRef.Value
 	e2eframework.Logf("Deployed brownfield VM %s with MoID: %s", input.BrownfieldVMName, brownfieldVMMoID)

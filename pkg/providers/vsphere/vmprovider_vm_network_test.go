@@ -1741,13 +1741,10 @@ func vmNetworkTests() {
 								Expect(c.Status).To(Equal(metav1.ConditionFalse))
 								Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
 								Expect(c.Message).To(ContainSubstring("because"))
-								if networkEnv == builder.NetworkEnvVDS {
-									Expect(c.Message).To(ContainSubstring(
-										"guest ID otherLinuxGuest does not support PCI hot plug"))
-								} else {
-									Expect(c.Message).To(ContainSubstring(
-										"supported only with vSphere Distributed Switch networking"))
-								}
+								// Spec 021 T031: every provider is validated
+								// live, so the guest decides.
+								Expect(c.Message).To(ContainSubstring(
+									"guest ID otherLinuxGuest does not support PCI hot plug"))
 								// The query itself worked: the verdict is not
 								// a resolution failure.
 								Expect(c.Message).ToNot(ContainSubstring("could not be read"))

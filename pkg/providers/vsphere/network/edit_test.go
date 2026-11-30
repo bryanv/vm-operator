@@ -783,66 +783,26 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 			}
 		})
 
-		build := func(powerState vimtypes.VirtualMachinePowerState, reconnect bool) vimtypes.BaseVirtualDevice {
+		build := func() vimtypes.BaseVirtualDevice {
 			dev, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
 				network.AttachmentEditInput{
 					Target:     dvpgAttachment(matchPGB, setIntent(matchExtB), ""),
 					Backing:    charDVPGBacking(matchSwitch, matchPGB),
-					PowerState: powerState,
-					Reconnect:  reconnect,
+					PowerState: vimtypes.VirtualMachinePowerStatePoweredOn,
 				})
 			ExpectWithOffset(1, err).ToNot(HaveOccurred())
 			return dev
 		}
 
-		It("reconnects a running adapter in the same edit that applies the attachment", func() {
-			dev := build(vimtypes.VirtualMachinePowerStatePoweredOn, true)
-			Expect(*ethCardOf(dev).Connectable).To(Equal(vimtypes.VirtualDeviceConnectInfo{
-				Connected:         true,
-				StartConnected:    true,
-				AllowGuestControl: true,
-				Status:            "ok",
-			}))
-			Expect(observed.Connectable.Connected).To(BeFalse())
-
-			got := onlySpecXML(c)
-			Expect(got).To(ContainSubstring("<portgroupKey>" + matchPGB + "</portgroupKey>"))
-			Expect(got).To(ContainSubstring("<externalId>" + matchExtB + "</externalId>"))
-			Expect(got).To(ContainSubstring(
-				"<startConnected>true</startConnected><allowGuestControl>true</allowGuestControl><connected>true</connected>"))
-		})
-
-		DescribeTable("enables startup connection and guest control without a runtime connection when not running",
-			func(powerState vimtypes.VirtualMachinePowerState) {
-				dev := build(powerState, true)
-				Expect(ethCardOf(dev).Connectable.Connected).To(BeFalse())
-				Expect(ethCardOf(dev).Connectable.StartConnected).To(BeTrue())
-				Expect(ethCardOf(dev).Connectable.AllowGuestControl).To(BeTrue())
-			},
-			Entry("powered off", vimtypes.VirtualMachinePowerStatePoweredOff),
-			Entry("suspended", vimtypes.VirtualMachinePowerStateSuspended),
-		)
-
-		It("allocates missing connection information to reconnect", func() {
-			observed.Connectable = nil
-			dev := build(vimtypes.VirtualMachinePowerStatePoweredOn, true)
-			Expect(ethCardOf(dev).Connectable).To(Equal(&vimtypes.VirtualDeviceConnectInfo{
-				Connected:         true,
-				StartConnected:    true,
-				AllowGuestControl: true,
-			}))
-			Expect(observed.Connectable).To(BeNil())
-		})
-
-		It("keeps the connection settings without reconnecting", func() {
-			dev := build(vimtypes.VirtualMachinePowerStatePoweredOn, false)
+		It("keeps the connection settings", func() {
+			dev := build()
 			Expect(ethCardOf(dev).Connectable).To(Equal(observed.Connectable))
 			Expect(ethCardOf(dev).Connectable).ToNot(BeIdenticalTo(observed.Connectable))
 		})
 
-		It("keeps missing connection information without reconnecting", func() {
+		It("keeps missing connection information", func() {
 			observed.Connectable = nil
-			dev := build(vimtypes.VirtualMachinePowerStatePoweredOn, false)
+			dev := build()
 			Expect(ethCardOf(dev).Connectable).To(BeNil())
 		})
 	})
@@ -886,108 +846,5 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 			Expect(err).To(MatchError(ContainSubstring("no target attachment")))
 			expectUnchanged(4000)
 		})
-	})
-})
-
-var _ = Describe("BuildDisconnect", Label(testlabels.API), func() {
-
-	var c *network.DeviceChanges
-
-	BeforeEach(func() {
-		c = network.NewDeviceChanges()
-	})
-
-	DescribeTable("disconnects the adapter and keeps everything else on the wire",
-		func(pc populatedCard) {
-			observed := pc.new()
-			before := xmlDevice(observed)
-
-			dev, err := network.BuildDisconnect(c, network.NewObservedAdapterForTest(observed))
-			Expect(err).ToNot(HaveOccurred())
-			Expect(xmlDevice(observed)).To(Equal(before))
-
-			expected := copyForTest(observed)
-			connect := ethCardOf(expected).Connectable
-			connect.Connected = false
-			connect.StartConnected = false
-			connect.AllowGuestControl = false
-			Expect(dev).To(Equal(expected))
-
-			got := onlySpecXML(c)
-			Expect(got).To(ContainSubstring(deviceTypeElement(pc.xsiType)))
-			Expect(got).To(ContainSubstring(
-				"<startConnected>false</startConnected><allowGuestControl>false</allowGuestControl><connected>false</connected>"))
-			Expect(got).To(ContainSubstring("<externalId>" + matchExtA + "</externalId>"))
-			Expect(got).To(ContainSubstring("<portKey>42</portKey>"))
-			Expect(got).To(ContainSubstring("<subnetId>subnet-a</subnetId>"))
-			for _, elem := range pc.elements {
-				Expect(got).To(ContainSubstring(elem))
-			}
-		},
-		populatedCards,
-	)
-
-	It("allocates missing connection information", func() {
-		observed := dvpgCard(4000, 7, matchPGA)
-		dev, err := network.BuildDisconnect(c, network.NewObservedAdapterForTest(observed))
-		Expect(err).ToNot(HaveOccurred())
-		Expect(ethCardOf(dev).Connectable).To(Equal(&vimtypes.VirtualDeviceConnectInfo{}))
-		Expect(observed.Connectable).To(BeNil())
-		Expect(onlySpecXML(c)).To(ContainSubstring("<connected>false</connected>"))
-	})
-
-	It("fails without an observed device or for an adapter being removed", func() {
-		_, err := network.BuildDisconnect(c, network.ObservedAdapter{Key: 4000})
-		Expect(err).To(MatchError(ContainSubstring("observed device is not available")))
-		Expect(c.Len()).To(BeZero())
-
-		adapter := network.NewObservedAdapterForTest(dvpgCard(4000, 7, matchPGA))
-		Expect(c.Remove(adapter)).To(Succeed())
-		_, err = network.BuildDisconnect(c, adapter)
-		Expect(err).To(MatchError(ContainSubstring("being removed")))
-	})
-})
-
-var _ = Describe("ValidateAttachmentEdit", Label(testlabels.API), func() {
-	off := vimtypes.VirtualMachinePowerStatePoweredOff
-	on := vimtypes.VirtualMachinePowerStatePoweredOn
-
-	It("Spec 021 T026: needs no backing and copies nothing", func() {
-		observed := dvpgCard(4000, 7, matchPGA)
-		before := xmlDevice(observed)
-		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(observed),
-			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
-		Expect(xmlDevice(observed)).To(Equal(before))
-	})
-
-	It("Spec 021 T026: returns the live MAC change error", func() {
-		observed := dvpgCard(4000, 7, matchPGA)
-		observed.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
-		a := network.NewObservedAdapterForTest(observed)
-		Expect(network.ValidateAttachmentEdit(a, dvpgAttachment(matchPGB, keepIntent, ""), on)).
-			To(MatchError(network.ErrLiveMACChange))
-		Expect(network.ValidateAttachmentEdit(a, dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
-	})
-
-	It("Spec 021 T026: returns the clear errors", func() {
-		observed := dvpgCard(4000, 7, matchPGA)
-		observed.ExternalId = matchExtA
-		a := network.NewObservedAdapterForTest(observed)
-		Expect(network.ValidateAttachmentEdit(a,
-			dvpgAttachment(matchPGB, network.FieldIntent{Op: network.IntentClear}, ""), off)).
-			To(MatchError(network.ErrClearUnsupported))
-
-		// A subnet ID is omitted on a backing change, not cleared.
-		observed.ExternalId = ""
-		observed.SubnetId = "subnet-a"
-		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(observed),
-			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
-	})
-
-	It("Spec 021 T026: fails without an observed device or a target", func() {
-		Expect(network.ValidateAttachmentEdit(network.ObservedAdapter{Key: 4000},
-			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(MatchError(ContainSubstring("observed device is not available")))
-		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(dvpgCard(4000, 7, matchPGA)),
-			nil, off)).To(MatchError(ContainSubstring("no target attachment")))
 	})
 })

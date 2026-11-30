@@ -1,5 +1,7 @@
 # Provider Design: Network Interface Reconciliation
 
+> **Amended 2026-11-30 (feature owner).** Every attachment change on a claimed adapter is applied as a same-unit Remove+Add, live when eligible and otherwise at power-off, so the guest sees a new adapter (spec G3). The only in-place attachment change is the live VPC restore Edit, which keeps the MAC address and provider allocation. Pending replacements are not disconnected and no attachment-operation record is kept (G4, Q7). There is no escape hatch (G9 and Q4 withdrawn). `Policy.EditAttachments` is now `Policy.ReplaceAttachments`, which also turns today's same-name orphan edit into a Remove+Add. Text below that describes an attachment Edit, a Disconnect action, reconnection, the operation record, or the escape hatch is superseded where it conflicts.
+
 This document describes what the new network interface code in the vSphere provider looks like and how a reconcile flows through it. It implements [plan.md](./plan.md). It realizes the conceptual records in [model.md](./model.md), the edit contract in [replacement.md](./replacement.md), and the status rules in [status.md](./status.md). Type and function names are proposals. The restructured code is the only implementation; there is no flag-off copy of the old path. A per-pass `Policy`, derived from the hot-plug capability, selects the new user-visible behaviors (see "Capability policy").
 
 ## Today's flow
@@ -55,7 +57,7 @@ Keep one representation of each fact. An interface holds its API spec directly; 
 | `network/provider.go` | new | `Observe` and `Prepare` share provider collection and normalization; ensuring CRs and decoding provider status are private helpers. Reuses today's `create*NetworkInterface` and `get*Device` helpers. The update path no longer calls the `waitFor*` pollers; the create path's prerequisite wait is unchanged. |
 | `network/matching.go` | new | Attachment normalization for desired and observed sides, and `Match`. Absorbs `FindMatchingEthCard`'s predicate and the per-provider `findMatchingEthCard*` helpers. |
 | `network/plan.go` | new | `BuildPlan`, `Action`, `DeviceChanges` accumulator. |
-| `network/edit.go` | new | `BuildAdd`, `BuildAttachmentEdit`, `BuildDisconnect`, connection-policy helpers, wire-presence handling. |
+| `network/edit.go` | new | `BuildAdd` and `BuildAttachmentEdit` (used only by the live VPC restore Edit), wire-presence handling. |
 | `network/eligibility.go` | new | `Eligibility` built from an injected `VirtualMachineConfigOption`; pure per-operation verdicts. |
 | `network/operation.go` | new | `OperationRecord` encode/decode to VM ExtraConfig. |
 | `network/network.go`, `reconcile.go`, `devices.go`, `nsxt.go` | changed | `UpdateEthCardDeviceChanges`, `reconcileNetworkInterfaces`, and `VPCPostRestoreBackingFixup` are replaced by the planner. `MapEthernetDevicesToSpecIdx` reads `Info`. `nsxt.go` keeps building per-cluster DVPG backings for Add and Edit; NSX attachments are compared by external ID, so no reverse lookup is added. |
@@ -371,7 +373,7 @@ Each unclaimed adapter is then dispositioned:
 `BuildPlan` is a pure function from `Info` and options to a `Plan`. It first decides one action per desired interface and per non-claimed adapter, then filters by eligibility, then groups.
 
 ```go
-type ActionKind string // NoOp Add Edit Disconnect Remove Replace Deferred
+type ActionKind string // NoOp Add Edit Remove Replace Deferred
 
 type Action struct {
 	Kind      ActionKind
@@ -394,9 +396,7 @@ Per `InterfaceState`, read `d=Spec`, `r=Provider`, `m=Match`, and `AttachmentCha
 
 ```text
 r Unknown|Failed      -> claimed: NoOp (keep); else Deferred
-r Pending, claimed    -> if AttachmentChange == Replacement
-                           and EditAttachments:
-                           Disconnect else NoOp
+r Pending, claimed    -> NoOp (the old attachment stays connected)
 r Pending, unclaimed  -> Deferred (reserve slot and CR)
 r Ready, None         -> Add (explicit supported type with AdapterTypes;
                            otherwise the existing creation behavior)
@@ -404,13 +404,13 @@ r Ready, Ambiguous    -> Deferred InterfaceMappingAmbiguous
 r Ready, claimed      -> AdapterTypes and explicit type mismatch?
                            Replace with requested type, before considering Edit
                         else equal(attachment)
-                           ? NoOp (or reconnect an unfinished handoff)
-                           : EditAttachments
-                             ? Edit, or Replace with the escape hatch
-                             : MatchOrphan with legacy edit evidence?
-                                 Edit (preserve observed type/key)
-                               : Replace (existing Remove+Add cases);
-                               VPC restore while on: Edit
+                           ? NoOp
+                           : MatchRestored while on
+                             ? Edit (VPC restore)
+                             : MatchOrphan with MutableNetworks
+                               and not ReplaceAttachments
+                               ? Edit (today's same-name orphan edit)
+                               : Replace at the same unit
 ```
 
 Per adapter: `Retiring` gives Remove, `Unclaimed` gives Remove, and `Protected` gives nothing.
@@ -447,10 +447,9 @@ func (c *DeviceChanges) Specs() []vimtypes.BaseVirtualDeviceConfigSpec
 
 - **Add** (`BuildAdd`): a fresh concrete card from the destination-type builder, plus the declared unit number, a distinct temporary key, compatible NIC-tuning fields folded in, and an explicit default `Connectable`. When `AdapterTypes` is false, keep existing creation behavior. A managed MAC is omitted so vSphere assigns it.
 - **Edit** (`BuildAttachmentEdit`): the copy from `DeviceChanges.Edit`. When the backing is unchanged, the backing is kept; otherwise it is replaced with a fresh target backing. Address type and MAC are set as a pair per the MAC table in [replacement.md](./replacement.md), and the external ID per its intent. With `EditAttachments` enabled, for a ready replacement or completion of a cancelled pending handoff, the same Edit sets `Connected=true` while running, `StartConnected=true`, and `AllowGuestControl=true`. Previous connection settings are not restored on that enabled path. The capability-absent legacy orphan-CR Edit preserves today’s connection settings and does not adopt the new automatic-reconnection policy. Type, key, unit, PCI slot, and tuning fields are untouched. Unrelated device edits preserve connection state rather than invoking this handoff rule.
-- **Disconnect** (`BuildDisconnect`): the copy with `Connected=false` while running, `StartConnected=false`, and `AllowGuestControl=false`.
 - **Replace**: `Remove` plus an `Add` at the same unit number in one task/group. With `AdapterTypes`, use the explicit destination type or preserve the observed type when omitted. An explicit type mismatch always uses this path, without an escape-hatch annotation or type-changing Edit. Check source hot-remove, destination hot-add, and the validated pair together. Populate the ready provider attachment and connected/start-connected defaults on the Add; do not transplant source-only fields. Resolve actual type/key/MAC afterward and persist guest invalidation in the same task, including key/MAC reuse.
 
-A field whose intent is `Clear` cannot be expressed through the pinned SDK, because empty strings are omitted on the wire. R10 validated the external-ID payload (an explicit empty element) and showed that `subnetId` cannot be cleared. Until the wire-presence serializer lands, `BuildAttachmentEdit` returns `ErrClearUnsupported` for an external ID with a `Clear` intent that the adapter has. The planner checks this in the decide phase (`ValidateAttachmentEdit`) and, together with the other cases R10 and the VPC testbed did not validate (an attachment that is neither a VDS distributed portgroup nor an NSX (VPC or NSX-T) segment with an attachment ID, an observed adapter not on a distributed portgroup, a card other than VMXNET3/E1000e, a named-network provider, or an adapter external ID the target does not overwrite), keeps today's behavior for them rather than an attachment Edit: Remove+Add, or the legacy same-name orphan edit with `MutableNetworks` (decided 2026-11-29 in T026; deferring them would block a network change that works today). No edit that silently keeps an old external ID is sent. A subnet ID is never cleared: on a backing change the Edit omits it, which is the valid reset. vCenter never reads it back on VDS, so this is a no-op there. On VPC the card reads it back, a backing change with it omitted is accepted and takes the new DVPG's ID, and restating the old one fails (research, VPC testbed, 2026-11-29). When the backing is kept, the observed subnet ID is restated, which vCenter accepts. On VPC and NSX-T every Edit sets the target's attachment ID, which cannot be cleared on an NSX-backed DVPG, and a VPC card is never attached without one. NSX-T (NCP) attachment Edits follow the same rules as VPC: the owner decided on 2026-11-30 that NSX-T behaves as VPC, its other flavor, in everything T026 depends on. An NSX-T card that does not report a subnet ID keeps today's path.
+A field whose intent is `Clear` cannot be expressed through the pinned SDK, because empty strings are omitted on the wire. R10 validated the external-ID payload (an explicit empty element) and showed that `subnetId` cannot be cleared. `BuildAttachmentEdit`, now used only by the live VPC restore Edit, returns `ErrClearUnsupported` for an external ID with a `Clear` intent that the adapter has; a restore always sets the new attachment ID, so that cannot occur there. A subnet ID is never cleared: on a backing change the Edit omits it, which is the valid reset. vCenter never reads it back on VDS. On VPC the card reads it back, a backing change with it omitted is accepted and takes the new DVPG's ID, and restating the old one fails (research, VPC testbed, 2026-11-29). When the backing is kept, the observed subnet ID is restated, which vCenter accepts. Every other attachment change replaces the adapter (owner decision 2026-11-30), so the new card is built fresh by `BuildAdd`.
 
 ## Readiness
 
@@ -563,7 +562,7 @@ The listing is a single labeled list split into `Info.Owned` (VM-owned, never ex
 // Everything else in the network code is unconditional.
 type Policy struct {
 	LiveChanges     bool // apply eligible changes while powered on
-	EditAttachments bool // broader Edit/Disconnect; false keeps legacy edits
+	ReplaceAttachments bool // replace today's same-name orphan edit too
 	InterfaceStatus bool // spec-first entries and new status fields
 	AdapterTypes    bool // honor explicit types; Replace on mismatch
 	ChangeVersion   bool // guard NIC tasks with ChangeVersion
@@ -575,7 +574,7 @@ func PolicyFromContext(ctx context.Context) Policy {
 		// Each field is wired to on by the last task of its
 		// delivery group; until then it is a literal false.
 		LiveChanges:     on,
-		EditAttachments: on,
+		ReplaceAttachments: on,
 		InterfaceStatus: on,
 		AdapterTypes:    on,
 		ChangeVersion:   on,
@@ -589,7 +588,7 @@ With every field false, the restructured code reproduces today's results:
 - An Add of any type builds VMXNet3.
 - Status keeps Tools-reported entries.
 - No `ChangeVersion` is set.
-- Running-VM changes wait for power-off, except VPC restore. Before T026, `handleRestoredVPCInterfaces` found a running VM's restored adapter by MAC and edited it in place (same MAC, new external ID and backing). Since T026 (2026-11-30), matching claims that adapter as `MatchRestored` while the annotation is present, and the planner plans the live Edit regardless of `Policy.LiveChanges` and of a requested power-off; `handleRestoredVPCInterfaces` submits only those Edits in their own task, as before. A powered-off restore keeps Remove+Add unless `usesAttachmentEdit` holds.
+- Running-VM changes wait for power-off, except VPC restore. Before T026, `handleRestoredVPCInterfaces` found a running VM's restored adapter by MAC and edited it in place (same MAC, new external ID and backing). Since T026 (2026-11-30), matching claims that adapter as `MatchRestored` while the annotation is present, and the planner plans the live Edit regardless of `Policy.LiveChanges` and of a requested power-off; `handleRestoredVPCInterfaces` submits only those Edits in their own task, as before. A powered-off restore keeps Remove+Add.
 
 The intended differences are the G2 and G8 fixes:
 

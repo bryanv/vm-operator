@@ -401,6 +401,12 @@ func getVPCSubnetPortDevice(
 		return dev, pkgerr.NoRequeueErrorf("waiting for logical switch ID to be assigned")
 	}
 
+	// A card without the attachment ID gets an NSX port that no SubnetPort
+	// tracks, so the device is not built until it is assigned.
+	if subnetPort.Status.Attachment.ID == "" {
+		return dev, pkgerr.NoRequeueErrorf("waiting for attachment ID to be assigned")
+	}
+
 	backing, err := getNetworkInterfaceBacking(ctx, vimClient, clusterMoRef, networkID, false, true)
 	if err != nil {
 		return dev, err

@@ -41,6 +41,7 @@ KIND              := $(BIN_DIR)/$(GOHOSTOSARCH)/kind
 GOCOV             := $(BIN_DIR)/$(GOHOSTOSARCH)/gocov
 GOCOV_XML         := $(BIN_DIR)/$(GOHOSTOSARCH)/gocov-xml
 KUBE_API_LINTER   := $(BIN_DIR)/$(GOHOSTOSARCH)/golangci-lint-kube-api-linter
+NILAWAY_LINTER    := $(BIN_DIR)/$(GOHOSTOSARCH)/golangci-lint-nilaway
 GOVULNCHECK       := $(BIN_DIR)/$(GOHOSTOSARCH)/govulncheck
 GOIMPORTS         := $(BIN_DIR)/$(GOHOSTOSARCH)/goimports
 
@@ -98,6 +99,20 @@ golangci-lint-kube-api-linter: kube-api-linter
 $(KUBE_API_LINTER): kube-api-linter/go.mod
 	GOOS=$(GOHOSTOS) GOARCH=$(GOHOSTARCH) \
 	go -C kube-api-linter build -tags=vmop_tools -o $(abspath $(@)) sigs.k8s.io/kube-api-linter/cmd/golangci-lint-kube-api-linter
+
+# golangci-lint does not bundle NilAway, so it is wired in as a module
+# plugin by the wrapper under ./nilawaylinter, which is built against the
+# same golangci-lint version as the golangci-lint target above.
+.PHONY: nilaway-linter
+nilaway-linter: $(NILAWAY_LINTER) ## Install golangci-lint-nilaway
+
+# Kept as an alias so the root Makefile's tooling-binary delegation rule,
+# which derives this name from the built binary's filename, still resolves.
+.PHONY: golangci-lint-nilaway
+golangci-lint-nilaway: nilaway-linter
+$(NILAWAY_LINTER): go.mod $(wildcard nilawaylinter/*.go)
+	GOOS=$(GOHOSTOS) GOARCH=$(GOHOSTARCH) \
+	go build -tags=vmop_tools -o $(abspath $(@)) ./nilawaylinter
 
 ginkgo: $(GINKGO) ## Install ginkgo
 $(GINKGO): go.mod

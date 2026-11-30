@@ -93,6 +93,7 @@ KUBECTL            := $(TOOLS_BIN_DIR)/kubectl
 ETCD               := $(TOOLS_BIN_DIR)/etcd
 GOVULNCHECK        := $(TOOLS_BIN_DIR)/govulncheck
 KUBE_API_LINTER    := $(TOOLS_BIN_DIR)/golangci-lint-kube-api-linter
+NILAWAY_LINTER     := $(TOOLS_BIN_DIR)/golangci-lint-nilaway
 KIND               := $(TOOLS_BIN_DIR)/kind
 
 # Allow overriding manifest generation destination directory
@@ -286,7 +287,7 @@ TOOLING_BINARIES := $(CRD_REF_DOCS) $(CONTROLLER_GEN) $(CONVERSION_GEN) \
                     $(GOLANGCI_LINT) $(KUSTOMIZE) \
                     $(KUBE_APISERVER) $(KUBEBUILDER) $(KUBECTL) $(ETCD) \
                     $(GINKGO) $(GOCOV) $(GOCOV_XML) $(GOVULNCHECK) $(KIND) \
-                    $(KUBE_API_LINTER)
+                    $(KUBE_API_LINTER) $(NILAWAY_LINTER)
 tools: $(TOOLING_BINARIES) ## Build tooling binaries
 $(TOOLING_BINARIES):
 	make -C $(TOOLS_DIR) $(@F)
@@ -345,6 +346,23 @@ lint-go-full: lint-go ## Run slower linters to detect possible issues
 .PHONY: lint-kal
 lint-kal: | $(KUBE_API_LINTER) ## Run Kube API Linter (KAL) against the active API version (api/v1alpha6)
 	cd api && $(abspath $(KUBE_API_LINTER)) run --config ../.golangci.kal.yml ./v1alpha6/...
+
+# NilAway is not a built-in golangci-lint linter; it is wired in as a
+# module plugin into the dedicated golangci-lint-nilaway binary (see
+# hack/tools/nilawaylinter). The lint-go config (.golangci.yml) cannot carry
+# the plugin settings because the stock golangci-lint binary fails on
+# unregistered module plugins, hence the dedicated .golangci.nilaway.yml.
+NILAWAY_LINT_DIRS := $(GO_MOD_DIRS_TO_LINT)
+.PHONY: lint-nilaway
+lint-nilaway: | $(NILAWAY_LINTER) ## Run NilAway (via golangci-lint) against the Go modules
+	@for d in $(NILAWAY_LINT_DIRS); do \
+		echo; \
+		echo "####################################################################"; \
+		echo "## NilAway-linting $$d"; \
+		echo "####################################################################"; \
+		echo; \
+		(cd "$$d" && "$(abspath $(NILAWAY_LINTER))" run -v --config "$(CURDIR)/.golangci.nilaway.yml" ./...) || exit 1; \
+	done
 
 .PHONY: lint-markdown
 lint-markdown: ## Lint the project's markdown

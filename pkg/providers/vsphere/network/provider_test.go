@@ -893,6 +893,12 @@ var _ = Describe("Provider status shapes", Label(testlabels.API), func() {
 			phase:  network.ResolutionPending,
 			reason: network.ReasonProviderStatusIncomplete,
 		}),
+		Entry("NCP ready without an interface ID", providerStatusCase{
+			providerType: pkgcfg.NetworkProviderTypeNSXT,
+			setStatus:    readyNCP(providerTestLSUUID, "", ""),
+			phase:        network.ResolutionPending,
+			reason:       network.ReasonProviderStatusIncomplete,
+		}),
 		Entry("NCP not ready", providerStatusCase{
 			providerType: pkgcfg.NetworkProviderTypeNSXT,
 			setStatus: func(obj ctrlclient.Object) {
@@ -933,6 +939,12 @@ var _ = Describe("Provider status shapes", Label(testlabels.API), func() {
 		Entry("VPC ready without a logical switch ID", providerStatusCase{
 			providerType: pkgcfg.NetworkProviderTypeVPC,
 			setStatus:    readyVPC("", "", "attach-1"),
+			phase:        network.ResolutionPending,
+			reason:       network.ReasonProviderStatusIncomplete,
+		}),
+		Entry("VPC ready without an attachment ID", providerStatusCase{
+			providerType: pkgcfg.NetworkProviderTypeVPC,
+			setStatus:    readyVPC(providerTestLSUUID, "00:50:56:AA:BB:CC", ""),
 			phase:        network.ResolutionPending,
 			reason:       network.ReasonProviderStatusIncomplete,
 		}),
@@ -1219,6 +1231,7 @@ var _ = Describe("Prepare", Label(testlabels.API), func() {
 			network.NCPCRName(providerTestVMName, "net-a", "eth0", true),
 			func(obj ctrlclient.Object) {
 				vnetIf := obj.(*ncpv1alpha1.VirtualNetworkInterface)
+				vnetIf.Status.InterfaceID = "iface-1"
 				vnetIf.Status.ProviderStatus = &ncpv1alpha1.VirtualNetworkInterfaceProviderStatus{
 					NsxLogicalSwitchID: providerTestLSUUID,
 				}
@@ -1229,6 +1242,7 @@ var _ = Describe("Prepare", Label(testlabels.API), func() {
 		Entry("VPC", pkgcfg.NetworkProviderTypeVPC, "",
 			func(obj ctrlclient.Object) {
 				sp := obj.(*vpcv1alpha1.SubnetPort)
+				sp.Status.Attachment.ID = "attach-1"
 				sp.Status.NetworkInterfaceConfig.LogicalSwitchUUID = providerTestLSUUID
 				sp.Status.Conditions = []vpcv1alpha1.Condition{
 					{Type: vpcv1alpha1.Ready, Status: corev1.ConditionTrue},

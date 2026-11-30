@@ -758,6 +758,17 @@ func decodeNCP(
 		return r
 	}
 
+	// A card without the interface ID gets an NSX port that nothing tracks,
+	// so the resource is not Ready until it is assigned.
+	if vnetIf.Status.InterfaceID == "" {
+		r.Phase = ResolutionPending
+		r.Reason = ReasonProviderStatusIncomplete
+		r.Message = fmt.Sprintf(
+			"VirtualNetworkInterface %s/%s is waiting for its interface ID to be assigned",
+			r.Ref.Namespace, r.Ref.Name)
+		return r
+	}
+
 	networkID := vnetIf.Status.ProviderStatus.NsxLogicalSwitchID
 	backingID, err := normalizeBackingID(ctx, networkID, false, true)
 	if err != nil {
@@ -811,6 +822,18 @@ func decodeVPC(
 		r.Reason = ReasonProviderStatusIncomplete
 		r.Message = fmt.Sprintf(
 			"SubnetPort %s/%s is waiting for its logical switch ID to be assigned",
+			r.Ref.Namespace, r.Ref.Name)
+		return r
+	}
+
+	// A card without the attachment ID gets an NSX port that no SubnetPort
+	// tracks (research, VPC testbed), so the resource is not Ready until it
+	// is assigned.
+	if subnetPort.Status.Attachment.ID == "" {
+		r.Phase = ResolutionPending
+		r.Reason = ReasonProviderStatusIncomplete
+		r.Message = fmt.Sprintf(
+			"SubnetPort %s/%s is waiting for its attachment ID to be assigned",
 			r.Ref.Namespace, r.Ref.Name)
 		return r
 	}

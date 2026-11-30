@@ -595,21 +595,29 @@ func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool 
 // interface's claimed adapter is planned as an attachment Edit
 // (BuildAttachmentEdit). Decide and compose both use it, so an Edit is
 // composed with the builder it was decided for. It holds only for what
-// research R10 validated, so every other case keeps today's behavior:
+// research R10 and the VPC testbed validated, so every other case keeps
+// today's behavior:
 //
 //   - Policy.EditAttachments is enabled.
 //   - The claim is by unit number, operation record, identity, or orphan; a
 //     positional claim is never edited.
-//   - The interface's provider is VDS, the target and the observed adapter
-//     are both on a distributed portgroup, and the adapter is a VMXNET3 or
-//     E1000e card.
+//   - The interface's provider is VDS with a target on a distributed
+//     portgroup, or NSX VPC with a target on an NSX segment and a non-empty
+//     attachment ID. A VPC card must never be attached without its
+//     attachment ID, which gives it an NSX port that no SubnetPort tracks,
+//     or with an attachment ID that another adapter carries. NSX-T (NCP)
+//     and named networks were not validated.
+//   - The observed adapter is on a distributed portgroup, which also carries
+//     a VPC segment, and is a VMXNET3 or E1000e card. It is on the same kind
+//     of network as the target: a VPC adapter reports a subnet ID and a VDS
+//     adapter does not. A move between VDS and VPC is not validated.
 //   - The adapter has no external ID, or the target sets one. A provider
 //     that sets none would keep a previous provider's external ID, because
 //     an empty value is not an authoritative clear yet.
 //   - The Edit can be built for a powered-off VM (ValidateAttachmentEdit). A
 //     running VM's Edit is deferred until it is powered off (deferLive).
 func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
-	if !in.Policy.EditAttachments || iface.Provider.Ref.Type != pkgcfg.NetworkProviderTypeVDS {
+	if !in.Policy.EditAttachments {
 		return false
 	}
 	switch iface.Match.Kind {
@@ -619,7 +627,30 @@ func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
 	}
 
 	target := iface.Provider.Target
-	if target == nil || target.Backing.Kind != BackingKindDVPortgroup {
+	if target == nil {
+		return false
+	}
+	switch iface.Provider.Ref.Type {
+	case pkgcfg.NetworkProviderTypeVDS:
+		if target.Backing.Kind != BackingKindDVPortgroup {
+			return false
+		}
+	case pkgcfg.NetworkProviderTypeVPC:
+		if target.Backing.Kind != BackingKindNSXSegment ||
+			target.ExternalID.Op != IntentSet || target.ExternalID.Value == "" {
+			return false
+		}
+		// A second card with an attachment ID in use takes over its NSX port
+		// and leaves the first card dead (research, VPC testbed). Identity
+		// matching claims a card that carries the target's ID, so another
+		// card carries it only after a unit-number or record claim.
+		for _, o := range info.Adapters {
+			if o.Key != iface.Match.AdapterKey && o.Attachment.ExternalID.Op == IntentSet &&
+				o.Attachment.ExternalID.Value == target.ExternalID.Value {
+				return false
+			}
+		}
+	default:
 		return false
 	}
 
@@ -638,6 +669,15 @@ func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
 	switch a.device.(type) {
 	case *vimtypes.VirtualVmxnet3, *vimtypes.VirtualE1000e:
 	default:
+		return false
+	}
+
+	// The adapter must be on the target's kind of network now: a move
+	// between a VDS and a VPC network was not validated. A VPC card always
+	// reads back its subnet ID and a VDS card never does (research R10, VPC
+	// testbed), so the observed subnet ID tells them apart.
+	hasSubnetID := a.device.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().SubnetId != ""
+	if hasSubnetID != (iface.Provider.Ref.Type == pkgcfg.NetworkProviderTypeVPC) {
 		return false
 	}
 

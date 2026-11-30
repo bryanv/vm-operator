@@ -97,7 +97,7 @@ func SharedNICMatcher(
 						return dev
 					}
 					return nil
-				case network.ActionNoOp, network.ActionEdit, network.ActionDisconnect,
+				case network.ActionNoOp, network.ActionEdit,
 					network.ActionRemove, network.ActionDeferred:
 				}
 			}

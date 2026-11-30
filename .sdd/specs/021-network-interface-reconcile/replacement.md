@@ -1,5 +1,7 @@
 # Replacing a Network Attachment by Editing Its Adapter
 
+> **Amended 2026-11-30 (feature owner).** Every attachment change on a claimed adapter is applied as a same-unit Remove+Add, live when eligible and otherwise at power-off, so the guest sees a new adapter (spec G3). The only in-place attachment change is the live VPC restore Edit, which keeps the MAC address and provider allocation. Pending replacements are not disconnected and no attachment-operation record is kept (G4, Q7). There is no escape hatch (G9 and Q4 withdrawn). `Policy.EditAttachments` is now `Policy.ReplaceAttachments`, which also turns today's same-name orphan edit into a Remove+Add. Text below that describes an attachment Edit, a Disconnect action, reconnection, the operation record, or the escape hatch is superseded where it conflicts.
+
 This is the detailed implementation contract for the replacement path in [plan.md](./plan.md). Replacing a provider attachment and replacing virtual hardware are distinct actions: an attachment-only replacement normally edits the existing concrete adapter. An explicit adapter-type mismatch always uses Remove+Add; attachment-only Remove+Add remains an explicit fallback. Both require independent capability and readiness checks.
 
 ## Identify a replacement before building a device

@@ -519,7 +519,7 @@ func matchByProviderEvidence(
 
 	for i, iface := range info.Interfaces {
 		switch iface.Match.Kind {
-		case network.MatchRecord, network.MatchIdentity, network.MatchOrphan:
+		case network.MatchRecord, network.MatchIdentity, network.MatchRestored, network.MatchOrphan:
 			if j, ok := devIdxByKey[iface.Match.AdapterKey]; ok {
 				result[i] = j
 			}

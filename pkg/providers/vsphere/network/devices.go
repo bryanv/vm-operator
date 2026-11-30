@@ -148,7 +148,7 @@ func ObservedInfo(
 // Match's AdapterKey identifies the interface's adapter.
 func IsClaim(kind MatchKind) bool {
 	switch kind {
-	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchOrphan, MatchPositional:
+	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored, MatchOrphan, MatchPositional:
 		return true
 	case MatchNone, MatchAmbiguous:
 	}

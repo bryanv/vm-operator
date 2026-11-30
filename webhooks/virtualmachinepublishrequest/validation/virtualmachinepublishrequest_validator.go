@@ -248,8 +248,8 @@ func (v validator) validateAsyncQuotaAnnotations(ctx *pkgctx.WebhookRequestConte
 		return allErrs
 	}
 
-	create := oldVMPub == nil
-	if create {
+	// Use an empty VMPub if oldVMPub is nil to validate a creation request.
+	if oldVMPub == nil {
 		oldVMPub = &vmopv1.VirtualMachinePublishRequest{}
 	}
 

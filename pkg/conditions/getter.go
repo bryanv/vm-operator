@@ -115,6 +115,10 @@ func GetLastTransitionTime(from Getter, t string) *metav1.Time {
 // summary returns a Ready condition with the summary of all the conditions existing
 // on an object. If the object does not have other conditions, no summary condition is generated.
 func summary(from Getter, options ...MergeOption) *metav1.Condition {
+	if from == nil {
+		return nil
+	}
+
 	conditions := from.GetConditions()
 
 	mergeOpt := &mergeOptions{}

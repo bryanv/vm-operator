@@ -5,6 +5,8 @@
 package kube
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
@@ -15,6 +17,9 @@ import (
 // For more information, please see Update 1 from the following issue:
 // https://github.com/kubernetes-sigs/controller-runtime/issues/2382.
 func SyncGVKToObject(obj runtime.Object, scheme *runtime.Scheme) error {
+	if obj == nil {
+		return fmt.Errorf("cannot sync GVK: nil object")
+	}
 	gvk, err := apiutil.GVKForObject(obj, scheme)
 	if err != nil {
 		return err

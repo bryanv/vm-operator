@@ -22,7 +22,11 @@ type Conditions []metav1.Condition
 
 // c4g returns a Conditions type from a Getter. This is used throughout this
 // package to reduce the need to write "Conditions(obj.GetConditions())".
+// A nil Getter yields an empty Conditions value.
 func c4g(g Getter) Conditions {
+	if g == nil {
+		return Conditions{}
+	}
 	return g.GetConditions()
 }
 

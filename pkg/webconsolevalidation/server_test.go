@@ -329,7 +329,9 @@ func getAvailablePort() int {
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "[::]:0")
 	if err != nil {
 		listener, err = (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
+	}
+	if err != nil || listener == nil {
+		Fail(fmt.Sprintf("failed to listen on an ephemeral port: %v", err))
 	}
 	defer func() {
 		Expect(listener.Close()).To(Succeed())

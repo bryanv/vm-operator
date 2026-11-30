@@ -337,24 +337,30 @@ func ensureUnmanagedDisksConfigsAreUpdated(
 				info.Disks[i].StoragePolicyID = pid
 			}
 
+			// A nil configSpec has no device changes to scan or update.
 			alreadyChanged := false
-			for j := range configSpec.DeviceChange {
-				dc := configSpec.DeviceChange[j].GetVirtualDeviceConfigSpec()
-				if info.Disks[i].DeviceKey == dc.Device.GetVirtualDevice().Key {
-					if pid != "" {
-						dc.Profile = append(
-							dc.Profile,
-							&vimtypes.VirtualMachineDefinedProfileSpec{
-								ProfileId: pid,
-							})
+			if configSpec != nil {
+				for j := range configSpec.DeviceChange {
+					dc := configSpec.DeviceChange[j].GetVirtualDeviceConfigSpec()
+					if dc == nil {
+						continue
 					}
-					if b := newCapacity; b > 0 {
-						dc.Device.(*vimtypes.VirtualDisk).CapacityInBytes = b
+					if info.Disks[i].DeviceKey == dc.Device.GetVirtualDevice().Key {
+						if pid != "" {
+							dc.Profile = append(
+								dc.Profile,
+								&vimtypes.VirtualMachineDefinedProfileSpec{
+									ProfileId: pid,
+								})
+						}
+						if b := newCapacity; b > 0 {
+							dc.Device.(*vimtypes.VirtualDisk).CapacityInBytes = b
+						}
+						alreadyChanged = true
 					}
-					alreadyChanged = true
 				}
 			}
-			if !alreadyChanged {
+			if configSpec != nil && !alreadyChanged {
 				dc := &vimtypes.VirtualDeviceConfigSpec{
 					Operation: vimtypes.VirtualDeviceConfigSpecOperationEdit,
 					Device:    info.Disks[i].Device,

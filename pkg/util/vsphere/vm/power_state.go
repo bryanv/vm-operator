@@ -364,7 +364,7 @@ func doAndWaitOnHardPowerOp(
 	}
 	if ti, err := t.WaitForResult(ctx); err != nil {
 		var ips *vimtypes.InvalidPowerState
-		if _, ok := fault.As(err, &ips); ok && ips.ExistingState == ips.RequestedState {
+		if _, ok := fault.As(err, &ips); ok && ips != nil && ips.ExistingState == ips.RequestedState {
 			log.Info(
 				"Power state already set",
 				"desiredPowerState",

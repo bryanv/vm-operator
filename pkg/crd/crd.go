@@ -83,6 +83,10 @@ func Install( //nolint:gocyclo
 	k8sClient ctrlclient.Client,
 	mutateFn func(kind string, obj *unstructured.Unstructured) error) error {
 
+	if k8sClient == nil {
+		return fmt.Errorf("cannot install CRDs: nil Kubernetes client")
+	}
+
 	baseCRDs, err := UnstructuredBases()
 	if err != nil {
 		return fmt.Errorf("failed to read embedded crd bases: %w", err)
@@ -789,6 +793,9 @@ func decode(fs embed.FS, fileName string, dst ctrlclient.Object) error {
 
 func specFieldPath(fieldNames ...string) []string {
 	result := []string{"schema", "openAPIV3Schema", "properties", "spec", "properties"}
+	if len(fieldNames) == 0 {
+		return result
+	}
 	result = append(result, fieldNames[0])
 	for _, name := range fieldNames[1:] {
 		// Use "[]" to indicate previous element is an array type.
@@ -803,6 +810,9 @@ func specFieldPath(fieldNames ...string) []string {
 
 func statusFieldPath(fieldNames ...string) []string {
 	result := []string{"schema", "openAPIV3Schema", "properties", "status", "properties"}
+	if len(fieldNames) == 0 {
+		return result
+	}
 	result = append(result, fieldNames[0])
 	for _, name := range fieldNames[1:] {
 		// Use "[]" to indicate previous element is an array type.

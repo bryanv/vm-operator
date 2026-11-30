@@ -1403,6 +1403,9 @@ func specCELPath(fieldPath string) []string {
 
 func buildFieldPath(parentField string, fieldNames ...string) []string {
 	result := []string{"schema", "openAPIV3Schema", "properties", parentField, "properties"}
+	if len(fieldNames) == 0 {
+		return result
+	}
 	result = append(result, fieldNames[0])
 	for _, name := range fieldNames[1:] {
 		// Use "[]" to indicate previous element is an array type.

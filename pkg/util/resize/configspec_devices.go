@@ -185,6 +185,15 @@ func zipVirtualDevicesOfType[T vimtypes.BaseVirtualDevice](
 	matchDevFn func(expectedDev, curDev T) vimtypes.BaseVirtualDevice,
 	expectedDevs, curDevs []T, defaultDevice bool) []vimtypes.BaseVirtualDeviceConfigSpec {
 
+	// Normalize nil slices so the zip/add/remove loops below can never
+	// index into a nil slice.
+	if expectedDevs == nil {
+		expectedDevs = []T{}
+	}
+	if curDevs == nil {
+		curDevs = []T{}
+	}
+
 	var deviceChanges []vimtypes.BaseVirtualDeviceConfigSpec
 
 	// For the expected and current devices of a type, zip the devices together to determine

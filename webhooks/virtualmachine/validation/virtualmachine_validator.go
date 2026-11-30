@@ -1955,7 +1955,7 @@ func (v validator) validateVolume(
 		volumeChanged = true
 	}
 
-	if oldVol == nil || vm == nil ||
+	if oldVol == nil || oldVM == nil || vm == nil ||
 		!equality.Semantic.DeepEqual(oldVM.Spec.Hardware, vm.Spec.Hardware) {
 
 		hardwareChanged = true
@@ -2849,7 +2849,7 @@ func (v validator) validateAnnotation(ctx *pkgctx.WebhookRequestContext, vm, old
 
 	// Use an empty VM if the oldVM is nil to validate a creation request.
 	create := oldVM == nil
-	if create {
+	if oldVM == nil {
 		oldVM = &vmopv1.VirtualMachine{}
 	}
 

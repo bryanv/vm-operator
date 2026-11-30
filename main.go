@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -103,6 +104,13 @@ func main() {
 
 	initManager()
 
+	// initManager exits above if the manager cannot be created, but guard
+	// here as well so a nil manager can never be dereferenced below.
+	if mgr == nil {
+		setupLog.Error(nil, "Controller manager is nil, exiting")
+		os.Exit(1)
+	}
+
 	initWebhookServer(managerOpts.EnableWebhookClientVerification)
 
 	initSIGUSR2RestartHandler()
@@ -181,7 +189,8 @@ func initCRDs() {
 
 	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
 	if err != nil {
-		setupLog.Error(err, "Failed to create client for installing/updating CRDs")
+		setupLog.Error(err, "Failed to create client for installing/updating CRDs, exiting")
+		os.Exit(1)
 	}
 
 	if err := pkgcrd.Install(ctx, c, nil); err != nil {
@@ -472,15 +481,27 @@ func initManager() {
 			"namespace", managerOpts.WatchNamespace)
 	}
 
-	var err error
-	mgr, err = pkgmgr.New(ctx, managerOpts)
+	m, err := pkgmgr.New(ctx, managerOpts)
 	if err != nil {
 		setupLog.Error(err, "Problem creating controller manager")
 		os.Exit(1)
 	}
+	if m == nil {
+		setupLog.Error(errors.New("controller manager is nil"), "Problem creating controller manager")
+		os.Exit(1)
+	}
+
+	// Assign to the global only once it is known to be non-nil, so the
+	// many reads of mgr elsewhere can never observe nil.
+	mgr = m
 }
 
 func initWebhookServer(enableWebhookClientVerification bool) {
+	if mgr == nil {
+		setupLog.Error(nil, "Controller manager is nil, exiting")
+		os.Exit(1)
+	}
+
 	setupLog.Info("Setting up webhook server TLS config")
 	webhookServer := mgr.GetWebhookServer()
 	srv := webhookServer.(*webhook.DefaultServer)
@@ -513,6 +534,11 @@ func initWebhookServer(enableWebhookClientVerification bool) {
 }
 
 func initSIGUSR2RestartHandler() {
+	if mgr == nil {
+		setupLog.Error(nil, "Controller manager is nil, exiting")
+		os.Exit(1)
+	}
+
 	setupLog.Info("SIGUSR2 restart handler",
 		"enabled", defaultConfig.SIGUSR2RestartEnabled)
 

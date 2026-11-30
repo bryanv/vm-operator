@@ -47,8 +47,16 @@ type Helper struct {
 // NewHelper returns an initialized Helper.
 func NewHelper(obj client.Object, crClient client.Client) (*Helper, error) {
 	// Return early if the object is nil.
+	if obj == nil {
+		return nil, fmt.Errorf("expected non-nil object")
+	}
 	if err := checkNilObject(obj); err != nil {
 		return nil, err
+	}
+
+	// Return early if the client is nil.
+	if crClient == nil {
+		return nil, fmt.Errorf("expected non-nil client")
 	}
 
 	// Get the GroupVersionKind of the object,

@@ -51,17 +51,18 @@ type localizedCondition struct {
 // mergeOptions allows the user to adapt this process to the specific needs by exposing a set of merge strategies.
 func merge(conditions []localizedCondition, targetCondition string, options *mergeOptions) *metav1.Condition {
 	g := getConditionGroups(conditions)
-	if len(g) == 0 {
+	top := g.TopGroup()
+	if top == nil {
 		return nil
 	}
 
-	if g.TopGroup().status == metav1.ConditionTrue {
+	if top.status == metav1.ConditionTrue {
 		return TrueCondition(targetCondition)
 	}
 
 	targetReason := getReason(g, options)
 	targetMessage := getMessage(g, options)
-	if g.TopGroup().status == metav1.ConditionFalse {
+	if top.status == metav1.ConditionFalse {
 		return FalseCondition(targetCondition, targetReason, "%s", targetMessage)
 	}
 	return UnknownCondition(targetCondition, targetReason, "%s", targetMessage)

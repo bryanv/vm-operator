@@ -91,6 +91,12 @@ func OverwriteWithUser[T comparable](dst **T, user, current *T) {
 		return
 	}
 
+	// desired is non-nil by construction above; guard defensively so *desired
+	// below can never panic.
+	if desired == nil {
+		return
+	}
+
 	if current == nil || *current != *desired {
 		// An update is required to the desired value.
 		*dst = desired

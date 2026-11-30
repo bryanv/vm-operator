@@ -854,6 +854,11 @@ func checkExtraConfig(
 
 func (w *Watcher) add(ctx context.Context, ref moRef, id string) error {
 	if _, ok := w.cv[ref]; ok {
+		// Defensively initialize the inner set; a missing entry here would
+		// otherwise panic the write on a nil map.
+		if w.cvr[ref] == nil {
+			w.cvr[ref] = map[string]struct{}{}
+		}
 		w.cvr[ref][id] = struct{}{}
 		return nil
 	}

@@ -293,10 +293,15 @@ func DatastoreFileExists(
 // the source spec to the destination. This function does not attempt to handle
 // any conflicts -- it is a blind copy. If the provided storagePolicyID is
 // non-empty, it is assigned to any all the copied disks.
+// If dst is nil, no copy is performed.
 func CopyStorageControllersAndDisks(
 	dst *vimtypes.VirtualMachineConfigSpec,
 	src vimtypes.VirtualMachineConfigSpec,
 	storagePolicyID string) {
+
+	if dst == nil {
+		return
+	}
 
 	ctrlKeys := map[int32]struct{}{}
 	diskCtrlKeys := map[int32]struct{}{}
@@ -489,6 +494,7 @@ func ValidateStorageControllerCompatibility(
 // MergeStorageControllersAndDisks performs the merging of storage
 // controllers and disks from source into destination. It removes duplicate
 // controllers, remaps disk controller keys, and copies controllers and disks.
+// If dst is nil, no merge is performed.
 func MergeStorageControllersAndDisks(
 	dst *vimtypes.VirtualMachineConfigSpec,
 	src vimtypes.VirtualMachineConfigSpec,
@@ -496,6 +502,10 @@ func MergeStorageControllersAndDisks(
 	controllersToRemove map[ControllerID]struct{},
 	storagePolicyID string,
 ) {
+	if dst == nil {
+		return
+	}
+
 	// Remove any controllers from dst that have duplicated controllers in
 	// src.
 	RemoveDevicesFromConfigSpec(dst, func(bvd vimtypes.BaseVirtualDevice) bool {

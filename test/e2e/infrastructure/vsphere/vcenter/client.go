@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/antchfx/htmlquery"
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	vapirest "github.com/vmware/govmomi/vapi/rest"
 	"github.com/vmware/govmomi/vim25"
@@ -132,6 +133,9 @@ func getWebSsoLocation(client *http.Client, hostname string) string {
 	Expect(err).NotTo(HaveOccurred())
 	resp, err := client.Do(req)
 	Expect(err).NotTo(HaveOccurred())
+	if resp == nil {
+		Fail(fmt.Sprintf("nil HTTP response for GET %s", req.URL))
+	}
 
 	defer func() { _ = resp.Body.Close() }()
 
@@ -142,6 +146,9 @@ func loginToWebSso(client *http.Client, location, username, password string) (st
 	auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 	resp, err := postForm(client, location, url.Values{castleAuthorizationKey: {fmt.Sprintf(castleAuthorizationFormat, auth)}})
 	Expect(err).NotTo(HaveOccurred())
+	if resp == nil {
+		Fail(fmt.Sprintf("nil HTTP response posting form to %s", location))
+	}
 
 	defer func() { _ = resp.Body.Close() }()
 
@@ -160,6 +167,9 @@ func loginToWebSso(client *http.Client, location, username, password string) (st
 func loginByTokenToH5(client *http.Client, hostname, relayState, samlResponse string) *http.Cookie {
 	resp, err := postForm(client, fmt.Sprintf(ssoLoginURLFormat, hostname), url.Values{samlResponseKey: {samlResponse}, relayStateKey: {relayState}})
 	Expect(err).NotTo(HaveOccurred())
+	if resp == nil {
+		Fail(fmt.Sprintf("nil HTTP response posting SAML token to %s", hostname))
+	}
 
 	defer func() { _ = resp.Body.Close() }()
 

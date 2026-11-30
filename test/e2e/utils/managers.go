@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -11,6 +12,9 @@ import (
 func GetCommandEnvVars(ctx context.Context, client ctrlclient.Client, ns, name, command string) (map[string]string, error) {
 	deployment, err := GetDeployment(ctx, client, ns, name)
 	Expect(err).ToNot(HaveOccurred())
+	if deployment == nil {
+		Fail(fmt.Sprintf("nil deployment %s/%s", ns, name))
+	}
 
 	Expect(command).ToNot(BeEmpty())
 

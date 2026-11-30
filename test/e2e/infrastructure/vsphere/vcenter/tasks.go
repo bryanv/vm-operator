@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/vmware/govmomi/history"
@@ -42,6 +43,9 @@ type VCTask struct {
 // allows optional filtering based on ManagedObjects in the vCenter inventory.
 func RecentTasks(client *vim25.Client, pastDuration time.Duration, entity *types.ManagedObjectReference) []VCTask {
 	now := getCurrentTime(client)
+	if now == nil {
+		Fail("unable to determine the current time from vCenter")
+	}
 	recentTimeDuration := now.Add(-1 * pastDuration)
 
 	return getTasksWithinTimeRange(client, entity, recentTimeDuration, time.Now())
@@ -85,7 +89,9 @@ func WaitForTaskToBeComplete(client *vim25.Client, targetTask *VCTask) types.Tas
 	taskObj := object.NewTask(client, obj)
 	taskInfo, err := taskObj.WaitForResult(context.Background())
 	Expect(err).NotTo(HaveOccurred())
-	Expect(taskInfo).NotTo(BeNil())
+	if taskInfo == nil {
+		Fail("nil TaskInfo returned while waiting for the task to complete")
+	}
 
 	return taskInfo.State
 }
@@ -132,6 +138,9 @@ func getTasksWithinTimeRange(client *vim25.Client, watch *types.ManagedObjectRef
 	}
 	res, err := methods.CreateCollectorForTasks(ctx, client, &taskReq)
 	Expect(err).NotTo(HaveOccurred())
+	if res == nil {
+		Fail("nil response returned when creating the task history collector")
+	}
 
 	collector := history.NewCollector(client, res.Returnval)
 	err = collector.Reset(ctx)

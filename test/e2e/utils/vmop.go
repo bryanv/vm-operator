@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
@@ -336,6 +337,9 @@ func IsFssEnabled(ctx context.Context, client ctrlclient.Client, deploymentNS, d
 func GetVcPNID(ctx context.Context, svClusterClient ctrlclient.Client, vmopNamespace string) string {
 	cm, err := GetConfigMap(ctx, svClusterClient, vmopNamespace, "vmware-system-vmop-config")
 	Expect(err).ToNot(HaveOccurred())
+	if cm == nil {
+		Fail("nil vmop config map in namespace " + vmopNamespace)
+	}
 
 	return cm.Data["VcPNID"]
 }

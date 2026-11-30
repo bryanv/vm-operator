@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	topologyv1 "github.com/vmware-tanzu/vm-operator/external/tanzu-topology/api/v1alpha1"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/vcenter"
@@ -144,6 +145,9 @@ func UpdateNamespaceWithZones(ctx context.Context, input BindZonesForNamespaceIn
 	_, cancelWatches := context.WithCancel(ctx)
 	retZoneList, err := ListZonesByNamespace(ctx, input.SvClusterClient, input.Namespace)
 	Expect(err).NotTo(HaveOccurred())
+	if retZoneList == nil {
+		Fail("nil zone list returned for namespace " + input.Namespace)
+	}
 	Expect(len(retZoneList.Items)).To(BeNumerically(">=", 2))
 
 	return retZoneList, cancelWatches

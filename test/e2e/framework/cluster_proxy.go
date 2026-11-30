@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -190,6 +191,9 @@ func (p *clusterProxy) GetRESTConfig() *rest.Config {
 	restConfig, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		loadingRules, &clientcmd.ConfigOverrides{}).ClientConfig()
 	Expect(err).ToNot(HaveOccurred(), "Failed to get ClientConfig from %q", p.kubeconfigPath)
+	if restConfig == nil {
+		Fail(fmt.Sprintf("nil rest.Config returned for kubeconfig %q", p.kubeconfigPath))
+	}
 
 	restConfig.UserAgent = "e2e"
 

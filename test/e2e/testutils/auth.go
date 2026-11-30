@@ -49,6 +49,9 @@ func CreateUserAndLogin(user *vcenter.User, supervisorClusterIP, tanzuKubernetes
 // Helper method to login with the given user on the VC and login, returning a kubectl plugin handle with a reference the their kubeconfig.
 func LoginWithUserWithRetry(user *vcenter.User, supervisorClusterIP, tanzuKubernetesClusterForTest string, tanzuKubernetesClusterNamespaceForTest string) *kubectl.KubectlPlugin {
 	By("logging in as the user")
+	if user == nil {
+		Fail("nil user passed to LoginWithUserWithRetry")
+	}
 
 	kubectlPlugin := kubectl.NewKubectlPlugin(fmt.Sprintf("%s-kubeconfig", user.Credentials.Username)).
 		WithUsername(user.Credentials.Username).

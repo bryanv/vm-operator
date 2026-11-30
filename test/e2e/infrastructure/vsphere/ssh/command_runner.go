@@ -102,6 +102,9 @@ func newSSHDialerWithRetries(hostname string, port int, config *ssh.ClientConfig
 	if pollErr != nil {
 		return nil, fmt.Errorf("failed to dial SSH host %s: %w", addr, pollErr)
 	}
+	if newClient == nil {
+		return nil, fmt.Errorf("failed to dial SSH host %s: no client was established", addr)
+	}
 
 	return newClient, nil
 }

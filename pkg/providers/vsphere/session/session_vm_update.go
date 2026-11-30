@@ -362,13 +362,17 @@ func (s *Session) reconcilePoweredOffOrPoweredOnVM(
 		networkErr)
 }
 
-// handleRestoredVPCInterfaces handles network device reconciliation after a VM is
-// restored from backup in VPC environments. When a VM is restored, its network
-// devices retain their original MAC addresses, but the VPC SubnetPort CR is recreated
-// with a new Status.Attachment.ID (ExternalID). This function detects such mismatches
-// and reconfigures the devices to use the new ExternalID and backing.
-// This is bespoke to just VPC restore - eventually we'll just handle this generally as
-// a part of hot plug.
+// handleRestoredVPCInterfaces applies the planner's live VPC restore Edits
+// after NSX restored the VM's SubnetPorts and set the
+// VPCInterfaceRestoredAnnotation. Each restored adapter keeps its MAC
+// address and moves to its SubnetPort's new attachment (see MatchRestored).
+// The Edits are applied in their own reconfigure, ahead of the VM's other
+// changes, so that no other change can block them.
+//
+// The annotation is removed once the Edits are submitted, or when no restore
+// remains pending (network.RestorePending). It is kept while a restored
+// SubnetPort is not Ready or a restore Edit is deferred, so the restore is
+// not lost.
 func (s *Session) handleRestoredVPCInterfaces(
 	vmCtx pkgctx.VirtualMachineContext,
 	vcVM *object.VirtualMachine) error {
@@ -378,50 +382,31 @@ func (s *Session) handleRestoredVPCInterfaces(
 		return nil
 	}
 
-	vmCtx.Logger.Info("VPC SubnetPorts needing to be restored", "interfaces", interfaces)
-
-	currentEthCards := object.VirtualDeviceList(vmCtx.MoVM.Config.Hardware.Device).
-		SelectByType((*vimtypes.VirtualEthernetCard)(nil))
-
-	var (
-		info     *network.Info
-		backings map[string]vimtypes.BaseVirtualDeviceBackingInfo
-	)
-	if st, ok := network.FromContext(vmCtx); ok {
-		info = st.Observed
-	}
-	if info != nil {
-		// A failure to resolve one interface's backing skips only that
-		// interface here; reconcileNetwork reports it.
-		backings, _ = network.EthernetCardBackings(vmCtx, vmCtx.VM, info)
+	st, ok := network.FromContext(vmCtx)
+	if !ok || st.Plan == nil || st.Observed == nil {
+		return nil
 	}
 
-	deviceChanges, err := network.VPCPostRestoreDeviceChanges(
-		vmCtx,
-		currentEthCards,
-		info,
-		backings)
-	if err != nil {
-		return err
-	}
-
+	deviceChanges := st.Plan.RestoreChanges(st.Observed)
 	if len(deviceChanges) == 0 {
-		delete(vmCtx.VM.Annotations, network.VPCInterfaceRestoredAnnotation)
-		vmCtx.Logger.Info("Determined no VPC SubnetPorts needed to restored")
+		if !network.RestorePending(st.Observed) {
+			delete(vmCtx.VM.Annotations, network.VPCInterfaceRestoredAnnotation)
+			vmCtx.Logger.Info("Determined no VPC SubnetPorts needed to be restored",
+				"interfaces", interfaces)
+		}
 		return nil
 	}
 
 	vmCtx.Logger.Info(
-		"Reconfiguring VM network devices for restored/failed-over VM",
+		"Reconfiguring VM network devices for restored VPC SubnetPorts",
+		"interfaces", interfaces,
 		"numDeviceChanges", len(deviceChanges))
 	configSpec := vimtypes.VirtualMachineConfigSpec{
 		DeviceChange: deviceChanges,
 	}
 
 	// The task makes the observed hardware stale.
-	if st, ok := network.FromContext(vmCtx); ok {
-		st.Submitted = true
-	}
+	st.Submitted = true
 
 	if _, err := res.NewVMFromObject(vcVM).Reconfigure(vmCtx, &configSpec); err != nil {
 		return fmt.Errorf("failed to reconfigure restored network devices: %w", err)
@@ -438,14 +423,11 @@ func (s *Session) poweredOnReconfigure(
 
 	configSpec := &vimtypes.VirtualMachineConfigSpec{}
 
-	if networkType, err := netsetutil.GetProviderType(vmCtx, s.K8sClient, vmCtx.VM.Namespace); err != nil {
-		return fmt.Errorf(
-			"failed to get network provider type while doing powered on reconfig: %w",
-			err)
-	} else if networkType == pkgcfg.NetworkProviderTypeVPC {
-		if err := s.handleRestoredVPCInterfaces(vmCtx, vcVM); err != nil {
-			return err
-		}
+	// A restore claim needs a VPC interface and the annotation NSX sets, so
+	// this needs no namespace provider check, and the planner's exempt
+	// restore Edits are always submitted here rather than in the shared task.
+	if err := s.handleRestoredVPCInterfaces(vmCtx, vcVM); err != nil {
+		return err
 	}
 
 	if err := vmopv1util.OverwriteAlwaysResizeConfigSpec(

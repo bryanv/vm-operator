@@ -18,7 +18,7 @@ import (
 	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 
-	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
+	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 )
 
 const (
@@ -155,97 +155,95 @@ func getDVPGsForCCR(
 	return uuidToDPVG, nil
 }
 
-// VPCPostRestoreDeviceChanges returns the VPCPostRestoreBackingFixup device
-// changes for the Ready interfaces of a network observation. Each interface
-// contributes its provider's pinned MAC address and external ID, and the
-// Ethernet card backing resolved for it in cardBackings; an interface without
-// a resolved backing is skipped.
-//
-// TODO(T026): Fold VPC restore into the planner and remove this.
-func VPCPostRestoreDeviceChanges(
-	vmCtx pkgctx.VirtualMachineContext,
-	currentEthCards []vimtypes.BaseVirtualDevice,
-	info *Info,
-	cardBackings map[string]vimtypes.BaseVirtualDeviceBackingInfo) ([]vimtypes.BaseVirtualDeviceConfigSpec, error) {
-
-	if info == nil {
-		return nil, nil
+// restoredInterfaceNames parses the value of the
+// VPCInterfaceRestoredAnnotation. nsx-operator appends the name of each
+// restored interface, which it takes from the SubnetPort's attachment
+// reference, separated by ", ". It returns nil when the value names no
+// interface, i.e. it is empty or "true".
+func restoredInterfaceNames(value string) map[string]struct{} {
+	if v := strings.TrimSpace(value); v == "" || strings.EqualFold(v, "true") {
+		return nil
 	}
-
-	// VPCPostRestoreBackingFixup still takes its inputs as Devices. This
-	// adapter keeps that representation inside this package.
-	devices := make([]Device, 0, len(info.Interfaces))
-	for _, iface := range info.Interfaces {
-		r := iface.Provider
-		backing := cardBackings[iface.Spec.Name]
-		if r.Phase != ResolutionReady || r.Target == nil || backing == nil {
-			continue
+	names := map[string]struct{}{}
+	for _, name := range strings.Split(value, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names[name] = struct{}{}
 		}
-
-		var externalID string
-		if r.Target.ExternalID.Op == IntentSet {
-			externalID = r.Target.ExternalID.Value
-		}
-
-		devices = append(devices, Device{
-			ProviderType:  r.Ref.Type,
-			InterfaceObj:  r.obj,
-			MacAddress:    r.Target.MAC.Pinned,
-			ExternalID:    externalID,
-			InterfaceName: iface.Spec.Name,
-			EthCard: &vimtypes.VirtualEthernetCard{
-				VirtualDevice: vimtypes.VirtualDevice{Backing: backing},
-			},
-		})
 	}
-
-	return VPCPostRestoreBackingFixup(vmCtx, currentEthCards, devices)
+	if len(names) == 0 {
+		return nil
+	}
+	return names
 }
 
-func VPCPostRestoreBackingFixup(
-	vmCtx pkgctx.VirtualMachineContext,
-	currentEthCards []vimtypes.BaseVirtualDevice,
-	devices []Device) ([]vimtypes.BaseVirtualDeviceConfigSpec, error) {
+// restoreNamed reports whether the restore annotation covers the interface.
+func (info *Info) restoreNamed(name string) bool {
+	if !info.RestoreRequested {
+		return false
+	}
+	if info.restoredInterfaces == nil {
+		return true
+	}
+	_, ok := info.restoredInterfaces[name]
+	return ok
+}
 
-	var deviceChanges []vimtypes.BaseVirtualDeviceConfigSpec
+// RestoreChanges returns the device changes of the plan's live VPC restore
+// Edits (restoreEdit), which are applied in their own reconfigure ahead of
+// the VM's other changes so that no other change can block them. It returns
+// nothing when the plan has none.
+func (p *Plan) RestoreChanges(info *Info) []vimtypes.BaseVirtualDeviceConfigSpec {
+	if p == nil || info == nil {
+		return nil
+	}
 
-	// Post a VPC restore, the SubnetPort will be updated with a new ExternalID and
-	// LogicalSwitchUUID (NetworkID) but the MAC is supposed to stay the same. Use that
-	// do an edit on existing device that have changed.
-	for _, dev := range devices {
-		if dev.MacAddress == "" || dev.ExternalID == "" {
-			continue
-		}
-
-		// Find device by MAC address.
-		for _, curDev := range currentEthCards {
-			ethCard := curDev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
-
-			if !strings.EqualFold(ethCard.MacAddress, dev.MacAddress) {
-				continue
-			}
-
-			if ethCard.ExternalId != dev.ExternalID {
-				vmCtx.Logger.Info(
-					"Updating network device ExternalID for restored/failed-over VM",
-					"name", dev.InterfaceName,
-					"macAddress", dev.MacAddress,
-					"oldExternalID", ethCard.ExternalId,
-					"newExternalID", dev.ExternalID,
-					"oldSubnetID", ethCard.SubnetId)
-
-				ethCard.ExternalId = dev.ExternalID
-				ethCard.Backing = dev.EthCard.GetVirtualDevice().Backing
-				ethCard.SubnetId = ""
-
-				deviceChanges = append(deviceChanges, &vimtypes.VirtualDeviceConfigSpec{
-					Device:    curDev,
-					Operation: vimtypes.VirtualDeviceConfigSpecOperationEdit,
-				})
-			}
-			break
+	restored := map[string]struct{}{}
+	for _, iface := range info.Interfaces {
+		if iface.Match.Kind == MatchRestored {
+			restored[iface.Spec.Name] = struct{}{}
 		}
 	}
 
-	return deviceChanges, nil
+	keys := map[int32]struct{}{}
+	for _, a := range p.Actions {
+		if _, ok := restored[a.Interface]; ok && a.Kind == ActionEdit {
+			keys[a.Adapter] = struct{}{}
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	var out []vimtypes.BaseVirtualDeviceConfigSpec
+	for _, spec := range p.DeviceChanges().Specs() {
+		s := spec.GetVirtualDeviceConfigSpec()
+		if _, ok := keys[s.Device.GetVirtualDevice().Key]; ok &&
+			s.Operation == vimtypes.VirtualDeviceConfigSpecOperationEdit {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+// RestorePending reports whether the VPC restore that the
+// VPCInterfaceRestoredAnnotation requests may still need an Edit, so the
+// annotation must be kept: the observation is incomplete, the SubnetPort of
+// a VPC interface the annotation names is not Ready yet, or an interface
+// still claims a restored adapter (MatchRestored). Once a restore Edit is
+// applied, the adapter carries the new attachment and identity matching
+// claims it instead.
+func RestorePending(info *Info) bool {
+	if info == nil || !info.Complete {
+		return true
+	}
+	for _, iface := range info.Interfaces {
+		if iface.Match.Kind == MatchRestored {
+			return true
+		}
+		if iface.Provider.Ref.Type == pkgcfg.NetworkProviderTypeVPC &&
+			iface.Provider.Phase != ResolutionReady && info.restoreNamed(iface.Spec.Name) {
+			return true
+		}
+	}
+	return false
 }

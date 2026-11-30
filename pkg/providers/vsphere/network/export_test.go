@@ -41,6 +41,13 @@ func NewObservedAdapterForTest(dev vimtypes.BaseVirtualDevice) ObservedAdapter {
 	return a
 }
 
+// SetInfoRestoreAnnotationForTest sets i's restore request from the value of
+// the VPCInterfaceRestoredAnnotation, as the collection does.
+func SetInfoRestoreAnnotationForTest(i *Info, value string) {
+	i.RestoreRequested = true
+	i.restoredInterfaces = restoredInterfaceNames(value)
+}
+
 // SetInfoOwnedObjectsForTest sets the raw owned provider resources on i.
 func SetInfoOwnedObjectsForTest(i *Info, objs []ctrlclient.Object) {
 	i.owned = objs

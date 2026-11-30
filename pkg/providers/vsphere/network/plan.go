@@ -395,7 +395,8 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 	for i, action := range p.Actions {
 		switch action.Kind {
 		case ActionAdd, ActionReplace, ActionEdit:
-			if action.Kind == ActionEdit && usesAttachmentEdit(info, info.Interfaces[i], in) {
+			if iface := info.Interfaces[i]; action.Kind == ActionEdit &&
+				(restoreEdit(iface, in) || usesAttachmentEdit(info, iface, in)) {
 				// An attachment Edit edits the observed card and takes the
 				// backing itself, so no new card is built.
 				continue
@@ -438,7 +439,15 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 			p.Actions[i].DeviceKey = p.changes.Add(newCards[i])
 		case ActionEdit:
 			var err error
-			if iface := info.Interfaces[i]; usesAttachmentEdit(info, iface, in) {
+			if iface := info.Interfaces[i]; restoreEdit(iface, in) {
+				// As before, a restore Edit keeps the adapter's connection
+				// settings.
+				_, err = BuildAttachmentEdit(p.changes, adapters[action.Adapter], AttachmentEditInput{
+					Target:     iface.Provider.Target,
+					Backing:    in.CardBackings[iface.Spec.Name],
+					PowerState: in.PowerState,
+				})
+			} else if usesAttachmentEdit(info, iface, in) {
 				_, err = BuildAttachmentEdit(p.changes, adapters[action.Adapter], AttachmentEditInput{
 					Target:     iface.Provider.Target,
 					Backing:    in.CardBackings[iface.Spec.Name],
@@ -525,7 +534,7 @@ func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 		action.Message = m.Evidence
 		return action
 
-	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchOrphan, MatchPositional:
+	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored, MatchOrphan, MatchPositional:
 	}
 
 	// TODO(T037): With Policy.AdapterTypes, an explicit spec.type that differs
@@ -581,6 +590,8 @@ func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool 
 	switch iface.Match.Kind {
 	case MatchOrphan:
 		return in.MutableNetworks
+	case MatchRestored:
+		return restoreEdit(iface, in)
 	case MatchUnitNumber, MatchRecord, MatchIdentity:
 		return false
 	case MatchPositional:
@@ -591,6 +602,19 @@ func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool 
 	return false
 }
 
+// restoreEdit reports whether the interface's attachment replacement is the
+// live Edit of a VPC restore. After an NSX restore, the recreated SubnetPort
+// keeps the adapter's MAC address but has a new attachment ID, and possibly a
+// new segment. While the VM is powered on, the claimed adapter is edited in
+// place to the new attachment, keeping its MAC address and connection
+// settings, as VM Operator has always done. The Edit is exempt from the live
+// change policy (deferLive). While the VM is powered off, the adapter is
+// replaced as before, unless usesAttachmentEdit holds.
+func restoreEdit(iface InterfaceState, in PlanInput) bool {
+	return iface.Match.Kind == MatchRestored &&
+		in.PowerState == vimtypes.VirtualMachinePowerStatePoweredOn
+}
+
 // usesAttachmentEdit reports whether an attachment replacement of the
 // interface's claimed adapter is planned as an attachment Edit
 // (BuildAttachmentEdit). Decide and compose both use it, so an Edit is
@@ -599,8 +623,8 @@ func attachmentEditAllowed(info *Info, iface InterfaceState, in PlanInput) bool 
 // today's behavior:
 //
 //   - Policy.EditAttachments is enabled.
-//   - The claim is by unit number, operation record, identity, or orphan; a
-//     positional claim is never edited.
+//   - The claim is by unit number, operation record, identity, restore, or
+//     orphan; a positional claim is never edited.
 //   - The interface's provider is VDS with a target on a distributed
 //     portgroup, or NSX VPC with a target on an NSX segment and a non-empty
 //     attachment ID. A VPC card must never be attached without its
@@ -621,7 +645,7 @@ func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
 		return false
 	}
 	switch iface.Match.Kind {
-	case MatchOrphan, MatchUnitNumber, MatchRecord, MatchIdentity:
+	case MatchOrphan, MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored:
 	case MatchPositional, MatchNone, MatchAmbiguous:
 		return false
 	}
@@ -788,6 +812,16 @@ func deferLive(
 	in PlanInput,
 	eligibility func() Eligibility) (Action, bool) {
 
+	if action.Kind == ActionEdit {
+		for _, iface := range info.Interfaces {
+			if iface.Spec.Name == action.Interface && restoreEdit(iface, in) {
+				// A VPC restore is applied live regardless of the live change
+				// policy and of a requested power state, as before.
+				return action, false
+			}
+		}
+	}
+
 	if !in.Policy.LiveChanges {
 		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
 			"%s requires the VM to be powered off", action.Message)), true
@@ -930,7 +964,7 @@ func buildPlannedAdd(iface InterfaceState, in PlanInput) (vimtypes.BaseVirtualDe
 
 func isClaim(kind MatchKind) bool {
 	switch kind {
-	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchOrphan, MatchPositional:
+	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored, MatchOrphan, MatchPositional:
 		return true
 	case MatchNone, MatchAmbiguous:
 	}

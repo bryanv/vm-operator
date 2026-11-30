@@ -585,6 +585,17 @@ type Info struct {
 	// succeeded.
 	Complete bool
 
+	// RestoreRequested is true when the VM has the
+	// VPCInterfaceRestoredAnnotation, which NSX sets after it recreates the
+	// VM's SubnetPorts on restore. Only then does matching claim restored
+	// adapters (MatchRestored).
+	RestoreRequested bool
+
+	// restoredInterfaces holds the interface names that the annotation
+	// lists. It is nil when the annotation names no interface, i.e. it is
+	// empty or "true", and then every interface may be restored.
+	restoredInterfaces map[string]struct{}
+
 	// owned holds the raw provider resources listed for Owned.
 	owned []ctrlclient.Object
 
@@ -826,6 +837,12 @@ const (
 
 	// MatchIdentity is a match through MAC address, external ID, or backing.
 	MatchIdentity MatchKind = "Identity"
+
+	// MatchRestored is a match of a VPC interface restored by NSX: the
+	// adapter carries the MAC address of the interface's recreated
+	// SubnetPort but the attachment ID of the SubnetPort it replaced. It is
+	// claimed only while the VM has the VPCInterfaceRestoredAnnotation.
+	MatchRestored MatchKind = "Restored"
 
 	// MatchOrphan is a match through an old provider resource for the same
 	// interface name.

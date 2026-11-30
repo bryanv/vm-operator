@@ -589,7 +589,7 @@ With every field false, the restructured code reproduces today's results:
 - An Add of any type builds VMXNet3.
 - Status keeps Tools-reported entries.
 - No `ChangeVersion` is set.
-- Running-VM changes wait for power-off, except VPC restore. Today `handleRestoredVPCInterfaces` edits a running VM's restored adapter in place (same MAC, new external ID and backing). The planner keeps that one live Edit when `EditAttachments` is false, and keeps Remove+Add for a powered-off restore.
+- Running-VM changes wait for power-off, except VPC restore. Before T026, `handleRestoredVPCInterfaces` found a running VM's restored adapter by MAC and edited it in place (same MAC, new external ID and backing). Since T026 (2026-11-30), matching claims that adapter as `MatchRestored` while the annotation is present, and the planner plans the live Edit regardless of `Policy.LiveChanges` and of a requested power-off; `handleRestoredVPCInterfaces` submits only those Edits in their own task, as before. A powered-off restore keeps Remove+Add unless `usesAttachmentEdit` holds.
 
 The intended differences are the G2 and G8 fixes:
 

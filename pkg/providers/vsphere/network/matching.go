@@ -61,6 +61,14 @@ var adapterRecordInterface = func(_ ObservedAdapter, _ types.UID) (string, bool)
 // Adapters are claimed one-to-one, and a later pass never takes an adapter an
 // earlier pass claimed:
 //
+//  0. Restore. Only while the VM has the VPCInterfaceRestoredAnnotation, a
+//     Ready VPC interface that the annotation names, or every one when it
+//     names none, claims the only adapter that carries its SubnetPort's
+//     pinned MAC address but another attachment ID, unless an adapter
+//     already carries the attachment ID. With VMNetworkUnitNumbers, a
+//     numbered interface claims it only at its unit number, and an
+//     unnumbered interface never claims an adapter at a unit number that
+//     another interface declares.
 //  1. Unit number. When VMNetworkUnitNumbers is enabled, a numbered interface
 //     claims the adapter at exactly its unit number or nothing. A numbered
 //     interface never uses any other evidence and never takes part in the
@@ -94,6 +102,7 @@ func MatchInterfaces(ctx context.Context, info *Info) {
 		return
 	}
 	m := newMatcher(ctx, info)
+	m.claimRestored()
 	m.claimUnitNumbers()
 	m.claimRecords()
 	m.claimUniqueIdentities()
@@ -232,6 +241,77 @@ func (m *matcher) availableAdapters() []ObservedAdapter {
 	return out
 }
 
+// claimRestored claims the adapters of the VPC interfaces that NSX restored.
+// After a restore, NSX recreates the VM's SubnetPorts with the MAC addresses
+// the adapters already have but with new attachment IDs, and sets the
+// VPCInterfaceRestoredAnnotation. No other pass claims such an adapter by its
+// evidence: identity needs the attachment ID, and a positional or unit number
+// claim would replace the adapter instead of moving it.
+func (m *matcher) claimRestored() {
+	if !m.info.RestoreRequested {
+		return
+	}
+
+	declared := map[int32]struct{}{}
+	if m.unitNumbers {
+		for _, iface := range m.info.Interfaces {
+			if u := iface.Spec.UnitNumber; u != nil {
+				declared[*u] = struct{}{}
+			}
+		}
+	}
+
+	for i, iface := range m.info.Interfaces {
+		r := iface.Provider
+		if !m.info.restoreNamed(iface.Spec.Name) ||
+			r.Ref.Type != pkgcfg.NetworkProviderTypeVPC || r.Phase != ResolutionReady || r.Target == nil {
+			continue
+		}
+		t := *r.Target
+		if t.Backing.Kind != BackingKindNSXSegment || t.MAC.Pinned == "" ||
+			t.ExternalID.Op != IntentSet || t.ExternalID.Value == "" {
+			continue
+		}
+
+		var (
+			candidates []ObservedAdapter
+			restored   bool
+		)
+		for _, a := range inUnitOrder(m.info.Adapters) {
+			if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value == t.ExternalID.Value {
+				// An adapter already carries the attachment. If it is not
+				// this one, another Edit would give two adapters the same
+				// attachment ID, and the second takes over the NSX port
+				// (research, VPC testbed).
+				restored = true
+				break
+			}
+			if m.available(a) && strings.EqualFold(a.MAC, t.MAC.Pinned) {
+				candidates = append(candidates, a)
+			}
+		}
+		if restored || len(candidates) != 1 {
+			continue
+		}
+
+		a := candidates[0]
+		if m.unitNumbers {
+			if u := iface.Spec.UnitNumber; u != nil {
+				if a.UnitNumber == nil || *a.UnitNumber != *u {
+					continue
+				}
+			} else if a.UnitNumber != nil {
+				if _, ok := declared[*a.UnitNumber]; ok {
+					continue
+				}
+			}
+		}
+
+		m.claim(i, a, MatchRestored, fmt.Sprintf(
+			"MAC address %s of restored SubnetPort %s/%s", t.MAC.Pinned, r.Ref.Namespace, r.Ref.Name))
+	}
+}
+
 func (m *matcher) claimUnitNumbers() {
 	if !m.unitNumbers {
 		return
@@ -239,7 +319,7 @@ func (m *matcher) claimUnitNumbers() {
 
 	for i := range m.info.Interfaces {
 		unitNumber := m.info.Interfaces[i].Spec.UnitNumber
-		if unitNumber == nil {
+		if unitNumber == nil || m.done[i] {
 			continue
 		}
 
@@ -523,7 +603,7 @@ func (m *matcher) classify() {
 
 func (m *matcher) attachmentChange(iface InterfaceState) AttachmentChange {
 	switch iface.Match.Kind {
-	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchOrphan, MatchPositional:
+	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored, MatchOrphan, MatchPositional:
 	default:
 		return AttachmentChangeUnknown
 	}

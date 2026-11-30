@@ -1818,7 +1818,7 @@ var _ = Describe("Attachment Edit planning", Label(testlabels.API), func() {
 		}))
 	})
 
-	DescribeTable("Spec 021 T026: a non-VDS provider is not edited, except by today's orphan edit",
+	DescribeTable("Spec 021 T026: a provider without a validated distributed portgroup target is not edited, except by today's orphan edit",
 		func(providerType pkgcfg.NetworkProviderType) {
 			for _, kind := range []network.MatchKind{network.MatchUnitNumber, network.MatchIdentity} {
 				info := claimInfo(kind, observedCard(), nil)
@@ -1904,6 +1904,8 @@ var _ = Describe("Attachment Edit planning", Label(testlabels.API), func() {
 				c.ExternalId = matchExtA
 				a.ExternalID = network.FieldIntent{Op: network.IntentClear}
 			}),
+		// An adapter that reports a subnet ID is on a VPC network, and a
+		// move from VPC to VDS is not validated.
 		Entry("Spec 021 T026: unit number, subnet ID on the adapter",
 			network.MatchUnitNumber, true, network.ActionReplace,
 			func(c *vimtypes.VirtualE1000e, _ *network.Attachment) {
@@ -2029,12 +2031,203 @@ var _ = Describe("Attachment Edit planning", Label(testlabels.API), func() {
 		}),
 	)
 
-	It("Spec 021 T026: replaces an adapter that reports a subnet ID", func() {
-		observed := observedCard()
-		observed.SubnetId = "subnet-a"
-		info := claimInfo(network.MatchUnitNumber, observed, nil)
-		p := plan(info, editInput("eth0"))
-		Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+	Context("Spec 021 T026: VPC", func() {
+		const (
+			observedSubnetID = "/orgs/default/projects/p/vpcs/v/subnets/old"
+		)
+
+		// vpcCard is a VMXNET3 card as VM Operator builds one for a VPC
+		// SubnetPort, on an NSX-backed DV portgroup, with the subnet ID
+		// that vCenter reads back.
+		vpcCard := func() *vimtypes.VirtualVmxnet3 {
+			card := nsxCard(4000, matchExtA, matchMACA)
+			card.UnitNumber = ptr.To[int32](7)
+			card.SubnetId = observedSubnetID
+			return card
+		}
+
+		// vpcTarget is a ready SubnetPort's attachment: its subnet's NSX
+		// segment, a new attachment ID, and a new pinned MAC address.
+		vpcTarget := func() *network.Attachment {
+			return &network.Attachment{
+				Backing:    network.BackingID{Kind: network.BackingKindNSXSegment, ID: matchLSUUID},
+				ExternalID: setIntent(matchExtB),
+				MAC:        network.MACPolicy{Pinned: matchMACB},
+			}
+		}
+
+		vpcInfo := func(
+			kind network.MatchKind,
+			observed vimtypes.BaseVirtualDevice,
+			mutate func(*network.Attachment)) *network.Info {
+
+			target := vpcTarget()
+			if mutate != nil {
+				mutate(target)
+			}
+			iface := readyIface("eth0", target)
+			iface.Provider.Ref.Type = pkgcfg.NetworkProviderTypeVPC
+			if kind == network.MatchUnitNumber {
+				iface = numbered(iface, 7)
+			}
+			info := matchInfo([]network.InterfaceState{iface}, observed)
+			switch kind {
+			case network.MatchIdentity:
+				info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: 4000}
+				info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+			case network.MatchOrphan:
+				network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
+					parityVPC("old-subnet", "eth0", matchExtA, matchMACA),
+				})
+			}
+			return info
+		}
+
+		DescribeTable("edits the adapter in place while powered off",
+			func(kind network.MatchKind, mutableNetworks bool) {
+				observed := vpcCard()
+				before := xmlDevice(observed)
+				info := vpcInfo(kind, observed, nil)
+				in := editInput("eth0")
+				in.MutableNetworks = mutableNetworks
+				p := plan(info, in)
+
+				Expect(info.Interfaces[0].Match.Kind).To(Equal(kind))
+				Expect(info.Interfaces[0].AttachmentChange).To(Equal(network.AttachmentChangeReplacement))
+				Expect(p.Actions).To(HaveLen(1))
+				Expect(p.Actions[0].Kind).To(Equal(network.ActionEdit))
+				Expect(p.Actions[0].Adapter).To(Equal(int32(4000)))
+				Expect(specOps(p)).To(Equal([]string{"edit:4000"}))
+
+				card := p.DeviceChanges().Specs()[0].GetVirtualDeviceConfigSpec().Device.(*vimtypes.VirtualVmxnet3)
+				Expect(card.Key).To(Equal(int32(4000)))
+				Expect(card.UnitNumber).To(HaveValue(Equal(int32(7))))
+				Expect(card.Backing).To(BeIdenticalTo(in.CardBackings["eth0"]))
+				Expect(card.ExternalId).To(Equal(matchExtB))
+				Expect(card.MacAddress).To(Equal(matchMACB))
+				Expect(card.AddressType).To(Equal(string(vimtypes.VirtualEthernetCardMacTypeManual)))
+				Expect(card.Connectable).ToNot(BeNil())
+				Expect(card.Connectable.StartConnected).To(BeTrue())
+
+				// Restating the observed subnet ID on a backing change fails
+				// with subnetIdMismatch; omitting it is the valid reset
+				// (research, VPC testbed).
+				Expect(card.SubnetId).To(BeEmpty())
+				Expect(onlySpecXML(p.DeviceChanges())).ToNot(ContainSubstring("subnetId"))
+				Expect(xmlDevice(observed)).To(Equal(before))
+			},
+			Entry("Spec 021 T026: unit-number claim", network.MatchUnitNumber, false),
+			Entry("Spec 021 T026: identity claim", network.MatchIdentity, false),
+			Entry("Spec 021 T026: orphan claim without MutableNetworks", network.MatchOrphan, false),
+			Entry("Spec 021 T026: orphan claim with MutableNetworks", network.MatchOrphan, true),
+		)
+
+		It("Spec 021 T026: positional claim still plans Remove+Add", func() {
+			observed := vpcCard()
+			observed.UnitNumber = nil
+			info := vpcInfo(network.MatchNone, observed, nil)
+			in := editInput("eth0")
+			in.MutableNetworks = true
+			p := plan(info, in)
+
+			Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchPositional))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		DescribeTable("Spec 021 T026: uses today's rules without a usable attachment ID",
+			func(extID network.FieldIntent) {
+				info := vpcInfo(network.MatchUnitNumber, vpcCard(), func(a *network.Attachment) {
+					a.ExternalID = extID
+				})
+				p := plan(info, editInput("eth0"))
+				Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+			},
+			Entry("Spec 021 T026: Keep", keepIntent),
+			Entry("Spec 021 T026: Set to an empty value", setIntent("")),
+		)
+
+		It("Spec 021 T026: uses today's rules when another adapter carries the attachment ID", func() {
+			other := nsxCard(4001, matchExtB, matchMACB)
+			other.UnitNumber = ptr.To[int32](8)
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+			info.Adapters = append(info.Adapters, network.NewObservedAdapterForTest(other))
+			p := plan(info, editInput("eth0"))
+
+			Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchUnitNumber))
+			for _, a := range p.Actions {
+				if a.Interface == "eth0" {
+					Expect(a.Kind).ToNot(Equal(network.ActionEdit))
+				}
+			}
+		})
+
+		It("Spec 021 T026: uses today's rules for a VPC target on a distributed portgroup", func() {
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), func(a *network.Attachment) {
+				a.Backing = network.BackingID{Kind: network.BackingKindDVPortgroup, ID: matchPGB}
+			})
+			p := plan(info, editInput("eth0"))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("Spec 021 T026: uses today's rules for an SR-IOV adapter", func() {
+			card := &vimtypes.VirtualSriovEthernetCard{}
+			charCard{
+				key:         4000,
+				addressType: vimtypes.VirtualEthernetCardMacTypeManual,
+				mac:         matchMACA,
+				externalID:  matchExtA,
+				subnetID:    observedSubnetID,
+				backing:     charDVPGBacking(matchSwitch, matchPGA),
+			}.apply(card.GetVirtualEthernetCard())
+			card.UnitNumber = ptr.To[int32](7)
+
+			info := vpcInfo(network.MatchUnitNumber, card, nil)
+			p := plan(info, editInput("eth0"))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("Spec 021 T026: uses today's rules for an adapter on a VDS network", func() {
+			observed := vpcCard()
+			observed.SubnetId = ""
+			info := vpcInfo(network.MatchUnitNumber, observed, nil)
+			p := plan(info, editInput("eth0"))
+			Expect(info.Interfaces[0].AttachmentChange).To(Equal(network.AttachmentChangeReplacement))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("Spec 021 T026: uses today's rules for NSX-T", func() {
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+			info.Interfaces[0].Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+			p := plan(info, editInput("eth0"))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("Spec 021 T026: defers the Edit when the card backing is not resolved", func() {
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+			in := editInput("eth0")
+			in.CardBackings = nil
+			p := plan(info, in)
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionEdit))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonBackingUnavailable))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("Spec 021 T026: defers the Edit while powered on", func() {
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+			in := editInput("eth0")
+			in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+			in.DesiredPowerState = vmopv1.VirtualMachinePowerStateOn
+			in.Policy.LiveChanges = true
+			in.ProviderType = pkgcfg.NetworkProviderTypeVPC
+			in.Eligibility = func() network.Eligibility {
+				return network.NewEligibility(eligOption(), eligPhoton)
+			}
+			p := plan(info, in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionEdit))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+		})
 	})
 
 	Context("Spec 021 T026: powered on", func() {

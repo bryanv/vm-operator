@@ -695,15 +695,70 @@ var _ = Describe("BuildAttachmentEdit", Label(testlabels.API), func() {
 			observed.SubnetId = "subnet-a"
 		})
 
-		It("refuses to change the backing of an adapter with a subnet ID", func() {
-			_, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
+		It("Spec 021 T026: omits the subnet ID when the backing changes", func() {
+			fresh := charDVPGBacking(matchSwitch, matchPGB)
+			dev, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
 				network.AttachmentEditInput{
 					Target:  dvpgAttachment(matchPGB, keepIntent, ""),
-					Backing: charDVPGBacking(matchSwitch, matchPGB),
+					Backing: fresh,
 				})
-			Expect(err).To(MatchError(network.ErrClearUnsupported))
-			Expect(err).To(MatchError(ContainSubstring(`subnet ID "subnet-a" must be cleared`)))
-			expectUnchanged(4000)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ethCardOf(dev).Backing).To(BeIdenticalTo(fresh))
+			Expect(ethCardOf(dev).SubnetId).To(BeEmpty())
+			Expect(onlySpecXML(c)).ToNot(ContainSubstring("subnetId"))
+			Expect(observed.SubnetId).To(Equal("subnet-a"))
+		})
+
+		Context("Spec 021 T026: VPC", func() {
+			// A VPC card reads back its DVPG's subnet ID (research, VPC
+			// testbed). Restating it on a move fails with subnetIdMismatch,
+			// and omitting it is accepted.
+			vpcTarget := func(extID string) *network.Attachment {
+				return &network.Attachment{
+					Backing:    network.BackingID{Kind: network.BackingKindNSXSegment, ID: matchLSUUID},
+					ExternalID: setIntent(extID),
+					MAC:        network.MACPolicy{Pinned: matchMACB},
+				}
+			}
+
+			BeforeEach(func() {
+				observed.ExternalId = matchExtA
+				observed.AddressType = string(vimtypes.VirtualEthernetCardMacTypeManual)
+				observed.MacAddress = matchMACA
+			})
+
+			It("omits the subnet ID on a move to a new attachment", func() {
+				fresh := charDVPGBacking(matchSwitch, matchPGB)
+				dev, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
+					network.AttachmentEditInput{
+						Target:     vpcTarget(matchExtB),
+						Backing:    fresh,
+						PowerState: vimtypes.VirtualMachinePowerStatePoweredOff,
+					})
+				Expect(err).ToNot(HaveOccurred())
+				card := ethCardOf(dev)
+				Expect(card.Backing).To(BeIdenticalTo(fresh))
+				Expect(card.ExternalId).To(Equal(matchExtB))
+				Expect(card.MacAddress).To(Equal(matchMACB))
+				Expect(card.AddressType).To(Equal(string(vimtypes.VirtualEthernetCardMacTypeManual)))
+				Expect(card.SubnetId).To(BeEmpty())
+				xml := onlySpecXML(c)
+				Expect(xml).ToNot(ContainSubstring("subnetId"))
+				Expect(xml).To(ContainSubstring("<externalId>" + matchExtB + "</externalId>"))
+			})
+
+			It("keeps the backing and restates the subnet ID for the same attachment", func() {
+				dev, err := network.BuildAttachmentEdit(c, network.NewObservedAdapterForTest(observed),
+					network.AttachmentEditInput{
+						Target:     vpcTarget(matchExtA),
+						Backing:    charDVPGBacking(matchSwitch, matchPGB),
+						PowerState: vimtypes.VirtualMachinePowerStatePoweredOff,
+					})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(ethCardOf(dev).Backing).To(Equal(observed.Backing))
+				Expect(ethCardOf(dev).SubnetId).To(Equal("subnet-a"))
+				Expect(onlySpecXML(c)).To(ContainSubstring("<subnetId>subnet-a</subnetId>"))
+			})
 		})
 
 		It("keeps the subnet ID when the backing is unchanged", func() {
@@ -922,9 +977,11 @@ var _ = Describe("ValidateAttachmentEdit", Label(testlabels.API), func() {
 			dvpgAttachment(matchPGB, network.FieldIntent{Op: network.IntentClear}, ""), off)).
 			To(MatchError(network.ErrClearUnsupported))
 
+		// A subnet ID is omitted on a backing change, not cleared.
+		observed.ExternalId = ""
 		observed.SubnetId = "subnet-a"
 		Expect(network.ValidateAttachmentEdit(network.NewObservedAdapterForTest(observed),
-			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(MatchError(network.ErrClearUnsupported))
+			dvpgAttachment(matchPGB, keepIntent, ""), off)).To(Succeed())
 	})
 
 	It("Spec 021 T026: fails without an observed device or a target", func() {

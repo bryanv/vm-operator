@@ -151,8 +151,7 @@ func BuildAttachmentEdit(
 		// never reads it back on a VDS adapter (research R10), and on an
 		// NSX VPC adapter, which reads it back, the omitted ID takes the new
 		// portgroup's while restating the old one fails (research, VPC
-		// testbed). NSX-T (NCP) was not validated; usesAttachmentEdit
-		// never plans an attachment Edit for it.
+		// testbed). NSX-T (NCP) is taken to behave as VPC.
 		ethCard.SubnetId = ""
 	}
 

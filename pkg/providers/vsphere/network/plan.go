@@ -620,21 +620,22 @@ func restoreEdit(iface InterfaceState, in PlanInput) bool {
 // (BuildAttachmentEdit). Decide and compose both use it, so an Edit is
 // composed with the builder it was decided for. It holds only for what
 // research R10 and the VPC testbed validated, so every other case keeps
-// today's behavior:
+// today's behavior. NSX-T (NCP) is taken to behave as NSX VPC, its other
+// flavor, in everything this depends on (owner decision, 2026-11-30):
 //
 //   - Policy.EditAttachments is enabled.
 //   - The claim is by unit number, operation record, identity, restore, or
 //     orphan; a positional claim is never edited.
 //   - The interface's provider is VDS with a target on a distributed
-//     portgroup, or NSX VPC with a target on an NSX segment and a non-empty
-//     attachment ID. A VPC card must never be attached without its
-//     attachment ID, which gives it an NSX port that no SubnetPort tracks,
-//     or with an attachment ID that another adapter carries. NSX-T (NCP)
-//     and named networks were not validated.
+//     portgroup, or NSX (VPC or NSX-T) with a target on an NSX segment and
+//     a non-empty attachment ID. An NSX card must never be attached without
+//     its attachment ID, which gives it an NSX port that no provider
+//     resource tracks, or with an attachment ID that another adapter
+//     carries. Named networks were not validated.
 //   - The observed adapter is on a distributed portgroup, which also carries
-//     a VPC segment, and is a VMXNET3 or E1000e card. It is on the same kind
-//     of network as the target: a VPC adapter reports a subnet ID and a VDS
-//     adapter does not. A move between VDS and VPC is not validated.
+//     an NSX segment, and is a VMXNET3 or E1000e card. It is on the same
+//     kind of network as the target: an NSX adapter reports a subnet ID and
+//     a VDS adapter does not. A move between VDS and NSX is not validated.
 //   - The adapter has no external ID, or the target sets one. A provider
 //     that sets none would keep a previous provider's external ID, because
 //     an empty value is not an authoritative clear yet.
@@ -659,7 +660,7 @@ func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
 		if target.Backing.Kind != BackingKindDVPortgroup {
 			return false
 		}
-	case pkgcfg.NetworkProviderTypeVPC:
+	case pkgcfg.NetworkProviderTypeVPC, pkgcfg.NetworkProviderTypeNSXT:
 		if target.Backing.Kind != BackingKindNSXSegment ||
 			target.ExternalID.Op != IntentSet || target.ExternalID.Value == "" {
 			return false
@@ -697,11 +698,12 @@ func usesAttachmentEdit(info *Info, iface InterfaceState, in PlanInput) bool {
 	}
 
 	// The adapter must be on the target's kind of network now: a move
-	// between a VDS and a VPC network was not validated. A VPC card always
-	// reads back its subnet ID and a VDS card never does (research R10, VPC
-	// testbed), so the observed subnet ID tells them apart.
+	// between a VDS and an NSX network was not validated. An NSX card reads
+	// back its subnet ID and a VDS card never does (research R10, VPC
+	// testbed; NSX-T assumed as VPC), so the observed subnet ID tells them
+	// apart. An NSX-T card that reports none keeps today's behavior.
 	hasSubnetID := a.device.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().SubnetId != ""
-	if hasSubnetID != (iface.Provider.Ref.Type == pkgcfg.NetworkProviderTypeVPC) {
+	if hasSubnetID != (iface.Provider.Ref.Type != pkgcfg.NetworkProviderTypeVDS) {
 		return false
 	}
 

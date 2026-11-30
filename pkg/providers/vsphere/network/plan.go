@@ -796,10 +796,14 @@ func deferIfBlocked(
 //     supports PCI hot plug (Eligibility). An unknown answer is unsupported.
 //   - Edit, Disconnect, and Replace wait for power-off until T033 validates
 //     them live.
-//   - Only VDS networks and non-SR-IOV adapters are validated live (research
-//     R1, R5, R14; T005 and T006 remain open for NSX-T, VPC, and SR-IOV), so
-//     an Add or Remove waits for power-off unless the configured provider
-//     and every desired interface's provider are VDS, and an SR-IOV adapter
+//   - VDS, named, NSX VPC, and NSX-T networks are validated live (research
+//     R1, R5, R14, and the VPC testbed; NSX-T is taken to behave as VPC, its
+//     other flavor), so an Add or Remove waits for power-off only when the
+//     configured provider or a desired interface's provider is unknown. An
+//     NSX adapter is never added live without its attachment ID, which gives
+//     it an NSX port that no provider resource tracks, or with an attachment
+//     ID that an observed adapter carries, which takes over that adapter's
+//     NSX port (VPC testbed). SR-IOV is not validated, so an SR-IOV adapter
 //     is never added or removed live. SR-IOV adapters also report
 //     plugAndPlay=false, but hotRemoveSupported=true.
 //
@@ -879,23 +883,46 @@ func deferLive(
 }
 
 // liveValidated reports whether action is a change of a kind that has been
-// validated live: on VDS networks and not on an SR-IOV adapter.
+// validated live: on a known network provider, not on an SR-IOV adapter, and
+// for an NSX adapter, with an attachment ID that no observed adapter carries.
 func liveValidated(info *Info, action Action, in PlanInput) Verdict {
-	vds := func(t pkgcfg.NetworkProviderType) bool {
+	known := func(t pkgcfg.NetworkProviderType) bool {
 		switch t {
-		case pkgcfg.NetworkProviderTypeVDS, pkgcfg.NetworkProviderTypeNamed:
+		case pkgcfg.NetworkProviderTypeVDS, pkgcfg.NetworkProviderTypeNamed,
+			pkgcfg.NetworkProviderTypeNSXT, pkgcfg.NetworkProviderTypeVPC:
 			return true
-		case pkgcfg.NetworkProviderTypeNSXT, pkgcfg.NetworkProviderTypeVPC:
 		}
 		return false
 	}
-	if !vds(in.ProviderType) {
-		return unsupported("live network changes are supported only with vSphere Distributed Switch networking")
+	if !known(in.ProviderType) {
+		return unsupported("the network provider %q is not known", in.ProviderType)
 	}
 	for _, iface := range info.Interfaces {
-		if t := iface.Provider.Ref.Type; t != "" && !vds(t) {
-			return unsupported(
-				"live network changes are supported only when every interface uses vSphere Distributed Switch networking")
+		if t := iface.Provider.Ref.Type; t != "" && !known(t) {
+			return unsupported("network interface %q uses the unknown network provider %q",
+				iface.Spec.Name, t)
+		}
+	}
+	if action.Kind == ActionAdd {
+		for _, iface := range info.Interfaces {
+			if iface.Spec.Name != action.Interface {
+				continue
+			}
+			t := iface.Provider.Target
+			if t == nil || t.Backing.Kind != BackingKindNSXSegment {
+				break
+			}
+			id := t.ExternalID
+			if id.Op != IntentSet || id.Value == "" {
+				return unsupported("the NSX attachment ID of network interface %q is not known", iface.Spec.Name)
+			}
+			for _, a := range info.Adapters {
+				if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value == id.Value {
+					return unsupported("adapter %d already carries the NSX attachment ID of network interface %q",
+						a.Key, iface.Spec.Name)
+				}
+			}
+			break
 		}
 	}
 	if action.Kind == ActionRemove {

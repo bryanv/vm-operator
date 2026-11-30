@@ -563,6 +563,18 @@ func vmNetworkTests() {
 					}
 					restoredExtID := ""
 
+					By("Spec 021 T026: mark the restored adapter with a field only an Edit keeps", func() {
+						devList, err := vcVM.Device(ctx)
+						Expect(err).ToNot(HaveOccurred())
+						for _, d := range devList.SelectByType(&vimtypes.VirtualEthernetCard{}) {
+							card := d.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
+							if card.ExternalId == extID(networkName0, interfaceName0) {
+								card.WakeOnLanEnabled = ptr.To(true)
+								Expect(vcVM.EditDevice(ctx, d)).To(Succeed())
+							}
+						}
+					})
+
 					By("simulate VPC restore", func() {
 						interfaceSpec := vm.Spec.Network.Interfaces[0]
 						interfaceName, networkName := interfaceSpec.Name, interfaceSpec.Network.Name
@@ -582,6 +594,30 @@ func vmNetworkTests() {
 					})
 
 					vm.Annotations[network.VPCInterfaceRestoredAnnotation] = interfaceName0
+
+					if powerState == vmopv1.VirtualMachinePowerStateOn {
+						setRestoredReady := func(status corev1.ConditionStatus) {
+							subnetPort := &vpcv1alpha1.SubnetPort{}
+							objKey := client.ObjectKey{
+								Name:      network.VPCCRName(vm.Name, networkName0, interfaceName0),
+								Namespace: vm.Namespace,
+							}
+							Expect(ctx.Client.Get(ctx, objKey, subnetPort)).To(Succeed())
+							subnetPort.Status.Conditions = []vpcv1alpha1.Condition{
+								{Type: vpcv1alpha1.Ready, Status: status},
+							}
+							Expect(ctx.Client.Status().Update(ctx, subnetPort)).To(Succeed())
+						}
+
+						By("Spec 021 T026: the annotation is kept while the restored SubnetPort is not Ready", func() {
+							setRestoredReady(corev1.ConditionFalse)
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).ToNot(Succeed())
+							Expect(vm.Annotations).To(HaveKeyWithValue(network.VPCInterfaceRestoredAnnotation, interfaceName0))
+						})
+
+						setRestoredReady(corev1.ConditionTrue)
+					}
+
 					Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
 					Expect(vm.Annotations).ToNot(HaveKey(network.VPCInterfaceRestoredAnnotation))
 
@@ -604,6 +640,15 @@ func vmNetworkTests() {
 							// restore the original one so we can use assertEthernetCard() as-is.
 							Expect(ethCard.ExternalId).To(Equal(restoredExtID))
 							ethCard.ExternalId = strings.TrimSuffix(ethCard.ExternalId, "-restored")
+						}
+						if powerState == vmopv1.VirtualMachinePowerStateOn {
+							// Spec 021 T026: a running VM's adapter is edited in
+							// place, so the field survives.
+							Expect(ethCard.WakeOnLanEnabled).To(HaveValue(BeTrue()))
+						} else {
+							// Spec 021 T026: a powered-off VM's adapter is
+							// replaced, as before.
+							Expect(ethCard.WakeOnLanEnabled == nil || !*ethCard.WakeOnLanEnabled).To(BeTrue())
 						}
 						np.assertEthernetCard(ctx, dev0, vm.Spec.Network.Interfaces[0], restoredNetworkIdx)
 

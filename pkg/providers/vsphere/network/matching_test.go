@@ -135,7 +135,7 @@ func claims(info *network.Info) map[string]int32 {
 	out := map[string]int32{}
 	for _, iface := range info.Interfaces {
 		switch iface.Match.Kind {
-		case network.MatchUnitNumber, network.MatchRecord, network.MatchIdentity,
+		case network.MatchUnitNumber, network.MatchRecord, network.MatchIdentity, network.MatchRestored,
 			network.MatchOrphan, network.MatchPositional:
 			out[iface.Spec.Name] = iface.Match.AdapterKey
 		case network.MatchNone, network.MatchAmbiguous:
@@ -166,7 +166,7 @@ func specIdxByKey(info *network.Info) map[int32]int {
 	out := map[int32]int{}
 	for i, iface := range info.Interfaces {
 		switch iface.Match.Kind {
-		case network.MatchUnitNumber, network.MatchRecord, network.MatchIdentity,
+		case network.MatchUnitNumber, network.MatchRecord, network.MatchIdentity, network.MatchRestored,
 			network.MatchOrphan, network.MatchPositional:
 			out[iface.Match.AdapterKey] = i
 		case network.MatchNone, network.MatchAmbiguous:

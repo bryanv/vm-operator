@@ -142,7 +142,7 @@ func interfaceState(
 func isClaim(kind network.MatchKind) bool {
 	switch kind {
 	case network.MatchUnitNumber, network.MatchRecord, network.MatchIdentity,
-		network.MatchOrphan, network.MatchPositional:
+		network.MatchRestored, network.MatchOrphan, network.MatchPositional:
 		return true
 	case network.MatchNone, network.MatchAmbiguous:
 	}

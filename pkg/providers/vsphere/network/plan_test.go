@@ -2295,3 +2295,303 @@ var _ = Describe("Attachment Edit planning", Label(testlabels.API), func() {
 		})
 	})
 })
+
+var _ = Describe("VPC restore", Label(testlabels.API), func() {
+
+	const (
+		restoredExtID    = "ext-id-restored"
+		observedSubnetID = "/orgs/default/projects/p/vpcs/v/subnets/s"
+	)
+
+	var (
+		ctx         context.Context
+		unitNumbers bool
+	)
+
+	BeforeEach(func() {
+		unitNumbers = false
+	})
+
+	// restoredCard is the adapter as the backup left it: the SubnetPort's
+	// MAC address and the attachment ID of the SubnetPort that NSX replaced.
+	restoredCard := func(key int32, unitNumber int32, mac string) *vimtypes.VirtualVmxnet3 {
+		card := nsxCard(key, matchExtA, mac)
+		card.UnitNumber = ptr.To(unitNumber)
+		card.SubnetId = observedSubnetID
+		card.Connectable = &vimtypes.VirtualDeviceConnectInfo{
+			Connected:         true,
+			StartConnected:    false,
+			AllowGuestControl: false,
+		}
+		return card
+	}
+
+	// vpcIface is a Ready interface on a recreated SubnetPort that keeps the
+	// MAC address and has a new attachment ID.
+	vpcIface := func(name, mac, extID string) network.InterfaceState {
+		iface := readyIface(name, &network.Attachment{
+			Backing:    network.BackingID{Kind: network.BackingKindNSXSegment, ID: matchLSUUID},
+			ExternalID: setIntent(extID),
+			MAC:        network.MACPolicy{Pinned: mac},
+		})
+		iface.Provider.Ref.Type = pkgcfg.NetworkProviderTypeVPC
+		return iface
+	}
+
+	restoreInfo := func(ifaces []network.InterfaceState, devices ...vimtypes.BaseVirtualDevice) *network.Info {
+		info := matchInfo(ifaces, devices...)
+		info.RestoreRequested = true
+		network.MatchInterfaces(ctx, info)
+		return info
+	}
+
+	poweredOn := func(names ...string) network.PlanInput {
+		in := poweredOffInput(names...)
+		in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+		in.DesiredPowerState = vmopv1.VirtualMachinePowerStateOn
+		in.ProviderType = pkgcfg.NetworkProviderTypeVPC
+		in.UnitNumbers = unitNumbers
+		return in
+	}
+
+	JustBeforeEach(func() {
+		ctx = matchContext(unitNumbers)
+	})
+
+	Context("Spec 021 T026: matching", func() {
+		It("claims the adapter with the SubnetPort's MAC address and another attachment ID", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			Expect(kinds(info)).To(Equal(map[string]network.MatchKind{"eth0": network.MatchRestored}))
+			Expect(claims(info)).To(Equal(map[string]int32{"eth0": 4000}))
+			Expect(changes(info)).To(HaveKeyWithValue("eth0", network.AttachmentChangeReplacement))
+			Expect(network.RestorePending(info)).To(BeTrue())
+		})
+
+		DescribeTable("claims only an interface that the annotation names",
+			func(value string, claimed bool) {
+				info := matchInfo(
+					[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+					restoredCard(4000, 7, matchMACA))
+				network.SetInfoRestoreAnnotationForTest(info, value)
+				network.MatchInterfaces(ctx, info)
+				if claimed {
+					Expect(kinds(info)["eth0"]).To(Equal(network.MatchRestored))
+				} else {
+					Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+				}
+			},
+			Entry("named", "eth0", true),
+			Entry("named among others", "eth2, eth0", true),
+			Entry("not named", "eth1, eth2", false),
+			Entry("true names every interface", "true", true),
+			Entry("empty names every interface", "", true),
+		)
+
+		It("does not claim an interface the annotation does not name, which stays deferred while running", func() {
+			// A user re-point of an interface with a spec MAC address looks
+			// like a restore: a new SubnetPort with the same MAC address.
+			info := matchInfo(
+				[]network.InterfaceState{
+					vpcIface("eth0", matchMACA, restoredExtID),
+					vpcIface("eth1", matchMACB, matchExtB),
+				},
+				restoredCard(4000, 7, matchMACA), nsxCard(4001, matchExtB, matchMACB))
+			network.SetInfoRestoreAnnotationForTest(info, "eth1")
+			network.MatchInterfaces(ctx, info)
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+
+			p := network.BuildPlan(info, poweredOn("eth0", "eth1"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred", "eth1=NoOp"}))
+			Expect(p.RestoreChanges(info)).To(BeEmpty())
+		})
+
+		It("keeps the restore pending only for a named interface that is not Ready", func() {
+			pending := vpcIface("eth1", matchMACB, matchExtB)
+			pending.Provider.Phase = network.ResolutionPending
+			info := matchInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID), pending},
+				nsxCard(4000, restoredExtID, matchMACA))
+			network.SetInfoRestoreAnnotationForTest(info, "eth0")
+			network.MatchInterfaces(ctx, info)
+			Expect(network.RestorePending(info)).To(BeFalse())
+
+			network.SetInfoRestoreAnnotationForTest(info, "eth0, eth1")
+			network.MatchInterfaces(ctx, info)
+			Expect(network.RestorePending(info)).To(BeTrue())
+		})
+
+		It("does not claim when another adapter carries the attachment ID", func() {
+			other := nsxCard(4001, restoredExtID, matchMACB)
+			other.UnitNumber = ptr.To[int32](8)
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA), other)
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+		})
+
+		It("does not claim without the restore annotation", func() {
+			info := matchInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			network.MatchInterfaces(ctx, info)
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+		})
+
+		It("claims by identity once the adapter carries the new attachment", func() {
+			card := restoredCard(4000, 7, matchMACA)
+			card.ExternalId = restoredExtID
+			info := restoreInfo([]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)}, card)
+			Expect(kinds(info)).To(Equal(map[string]network.MatchKind{"eth0": network.MatchIdentity}))
+			Expect(changes(info)).To(HaveKeyWithValue("eth0", network.AttachmentChangeUnchanged))
+			Expect(network.RestorePending(info)).To(BeFalse())
+		})
+
+		It("does not claim when two adapters carry the MAC address", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA), restoredCard(4001, 8, matchMACA))
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+		})
+
+		It("does not claim for an NSX-T interface", func() {
+			iface := vpcIface("eth0", matchMACA, restoredExtID)
+			iface.Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+			info := restoreInfo([]network.InterfaceState{iface}, restoredCard(4000, 7, matchMACA))
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+		})
+
+		It("does not claim while the SubnetPort is not Ready", func() {
+			iface := vpcIface("eth0", matchMACA, restoredExtID)
+			iface.Provider.Phase = network.ResolutionPending
+			info := restoreInfo([]network.InterfaceState{iface}, restoredCard(4000, 7, matchMACA))
+			Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+			Expect(network.RestorePending(info)).To(BeTrue())
+		})
+
+		Context("with unit numbers", func() {
+			BeforeEach(func() {
+				unitNumbers = true
+			})
+
+			It("claims a numbered interface's adapter at its unit number", func() {
+				info := restoreInfo(
+					[]network.InterfaceState{numbered(vpcIface("eth0", matchMACA, restoredExtID), 7)},
+					restoredCard(4000, 7, matchMACA))
+				Expect(kinds(info)).To(Equal(map[string]network.MatchKind{"eth0": network.MatchRestored}))
+			})
+
+			It("does not claim a numbered interface's adapter at another unit number", func() {
+				info := restoreInfo(
+					[]network.InterfaceState{numbered(vpcIface("eth0", matchMACA, restoredExtID), 8)},
+					restoredCard(4000, 7, matchMACA))
+				Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+			})
+
+			It("does not claim an adapter at a unit number another interface declares", func() {
+				other := numbered(vpcIface("eth1", matchMACB, matchExtB), 7)
+				info := restoreInfo(
+					[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID), other},
+					restoredCard(4000, 7, matchMACA))
+				Expect(kinds(info)["eth0"]).ToNot(Equal(network.MatchRestored))
+				Expect(kinds(info)["eth1"]).To(Equal(network.MatchUnitNumber))
+			})
+		})
+	})
+
+	Context("Spec 021 T026: planning", func() {
+		expectRestoreEdit := func(p *network.Plan, info *network.Info, in network.PlanInput) {
+			GinkgoHelper()
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Edit"}))
+			Expect(p.Actions[0].Adapter).To(Equal(int32(4000)))
+
+			specs := p.RestoreChanges(info)
+			Expect(specs).To(HaveLen(1))
+			Expect(specOps(p)).To(Equal([]string{"edit:4000"}))
+			card := specs[0].GetVirtualDeviceConfigSpec().Device.(*vimtypes.VirtualVmxnet3)
+			Expect(card.ExternalId).To(Equal(restoredExtID))
+			Expect(card.MacAddress).To(Equal(matchMACA))
+			Expect(card.AddressType).To(Equal(string(vimtypes.VirtualEthernetCardMacTypeManual)))
+			Expect(card.Backing).To(BeIdenticalTo(in.CardBackings["eth0"]))
+			Expect(card.SubnetId).To(BeEmpty())
+			Expect(card.UnitNumber).To(HaveValue(Equal(int32(7))))
+			// The connection settings are kept, as before.
+			Expect(card.Connectable.Connected).To(BeTrue())
+			Expect(card.Connectable.StartConnected).To(BeFalse())
+			Expect(card.Connectable.AllowGuestControl).To(BeFalse())
+		}
+
+		It("edits the adapter live without the live change policy", func() {
+			observed := restoredCard(4000, 7, matchMACA)
+			before := xmlDevice(observed)
+			info := restoreInfo([]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)}, observed)
+			in := poweredOn("eth0")
+			Expect(in.Policy.LiveChanges).To(BeFalse())
+			p := network.BuildPlan(info, in)
+			expectRestoreEdit(p, info, in)
+			Expect(xmlDevice(observed)).To(Equal(before))
+
+			proposed := network.ProposedActions(info, in)
+			Expect(proposed).To(HaveLen(1))
+			Expect(proposed[0].Kind).To(Equal(network.ActionEdit))
+		})
+
+		It("edits the adapter live while a power-off is requested", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			in := poweredOn("eth0")
+			in.DesiredPowerState = vmopv1.VirtualMachinePowerStateOff
+			expectRestoreEdit(network.BuildPlan(info, in), info, in)
+		})
+
+		It("replaces the adapter while powered off", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			p := network.BuildPlan(info, poweredOffInput("eth0"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace"}))
+			Expect(p.RestoreChanges(info)).To(BeEmpty())
+		})
+
+		It("defers the Edit while the backing is not resolved, keeping the restore pending", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			in := poweredOn("eth0")
+			in.CardBackings = nil
+			p := network.BuildPlan(info, in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionEdit))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonBackingUnavailable))
+			Expect(p.RestoreChanges(info)).To(BeEmpty())
+			Expect(network.RestorePending(info)).To(BeTrue())
+		})
+
+		It("returns only the restore Edits", func() {
+			info := restoreInfo(
+				[]network.InterfaceState{
+					vpcIface("eth0", matchMACA, restoredExtID),
+					vpcIface("eth1", matchMACB, matchExtB),
+				},
+				restoredCard(4000, 7, matchMACA))
+			in := poweredOn("eth0", "eth1")
+			p := network.BuildPlan(info, in)
+
+			// The new interface's Add waits for the live change policy.
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Edit", "eth1=Deferred"}))
+			Expect(p.RestoreChanges(info)).To(HaveLen(1))
+		})
+
+		It("keeps a running VM's other changes deferred without the annotation", func() {
+			info := matchInfo(
+				[]network.InterfaceState{vpcIface("eth0", matchMACA, restoredExtID)},
+				restoredCard(4000, 7, matchMACA))
+			network.MatchInterfaces(ctx, info)
+			p := network.BuildPlan(info, poweredOn("eth0"))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.RestoreChanges(info)).To(BeEmpty())
+		})
+	})
+})

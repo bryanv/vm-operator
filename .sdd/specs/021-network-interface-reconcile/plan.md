@@ -157,10 +157,10 @@ The feature owner decided on 2026-10-20 that the restructuring ships outside any
 | Pending interfaces as data; shutdown and independent work proceed; explicit power-on gate; update path writes `VirtualMachineNetworkReady` | Yes (G2 fix) | Same |
 | Provider pass without polling; end-of-pass `RequeueError` | Yes | Same |
 | Cleanup with UID preconditions, retried and reported | Yes (G8 fix) | Same |
-| Unified update and resize dispatch; fail-over and VPC restore in the shared task | Yes | Same |
+| Unified update and resize dispatch; fail-over and VPC restore planned by the shared planner (the VPC restore Edit keeps its own task, decided 2026-11-30) | Yes | Same |
 | `UpdatedEthCards` removed; MACs taken from observation | Yes | Same |
 | Network change on a running VM | New operations deferred to power-off, now reported as `PowerOffRequired` | Applied when eligible (G1) |
-| VPC restore (`nsx/reconfigure-nic`) | In-place Edit while running and Remove and Add while powered off, as today; now in the shared task, and the annotation is cleared only once observed | Ordinary attachment Edit in both states |
+| VPC restore (`nsx/reconfigure-nic`) | In-place Edit while running and Remove and Add while powered off, as today. The planner claims the restored adapter (`MatchRestored`) and plans the Edit; it is submitted in its own task ahead of the shared one, as today (decided 2026-11-30), so no other change can block it. The annotation is kept while a restore may still need an Edit | Ordinary attachment Edit in both states |
 | Attachment change on an identified adapter | Preserve today’s same-name orphan-CR Edit; use Remove+Add for the existing unmatched/replacement cases | Edit in place; disconnect while pending; escape hatch (G3, G4, G9) |
 | Add with an explicit `type` | Existing behavior | Requested concrete type when supported (G16) |
 | Explicit type differs from matched adapter | No new type convergence | Remove+Add at the same unit; live only for validated pairs (G16) |

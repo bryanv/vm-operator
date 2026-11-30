@@ -9,6 +9,11 @@
 // or VM Operator; the experiments that need one (R9, R11, and the operator
 // halves of R3/R6) are out of scope here.
 //
+// The VPC experiments (VPCENV, VPC1, VPC2, VPC4, VPC10, VPC11, and VPC11R; see
+// vpc.go) repeat R1/R14, R2/R3, R4, R10, and the platform half of R11 on NSX
+// VPC subnet ports. They create SubnetPort CRs through -sv and read NSX
+// state from the NSX Manager named by NSX_HOST, NSX_USER, and NSX_PASS.
+//
 // Each experiment makes linked clones of a powered-off base VM snapshot. The
 // base VM must run a Linux guest with open-vm-tools and systemd-networkd and
 // accept guest operations with -guest-user/-guest-password. Every request is
@@ -79,6 +84,9 @@ type config struct {
 
 	guestUser, guestPassword string
 
+	sv, ns                          string
+	vpcPeer, vpcSubnetB, vpcSubnetC string
+
 	out  string
 	exps string
 	keep bool
@@ -113,6 +121,11 @@ func parseFlags() config {
 	flag.StringVar(&c.netC, "net-c", "", "distributed portgroup on a different switch")
 	flag.StringVar(&c.guestUser, "guest-user", "root", "guest user for guest operations")
 	flag.StringVar(&c.guestPassword, "guest-password", "", "guest password for guest operations")
+	flag.StringVar(&c.sv, "sv", "", "command that runs its argument as a shell script on a Supervisor control plane VM (VPC experiments)")
+	flag.StringVar(&c.ns, "ns", "", "namespace for the VPC experiments' SubnetPorts")
+	flag.StringVar(&c.vpcPeer, "vpc-peer", "", "IP of a peer on the default VPC subnet set (VPC experiments)")
+	flag.StringVar(&c.vpcSubnetB, "vpc-subnet-b", "subnet-b", "second VPC Subnet")
+	flag.StringVar(&c.vpcSubnetC, "vpc-subnet-c", "subnet-c", "third VPC Subnet")
 	flag.StringVar(&c.out, "out", "nic-hot-plug-results", "output directory")
 	flag.StringVar(&c.exps, "exp", "R10", "comma-separated experiments to run")
 	flag.BoolVar(&c.keep, "keep", false, "keep probe VMs")
@@ -136,11 +149,12 @@ type runner struct {
 
 	nets map[string]object.NetworkReference
 
-	created []*object.VirtualMachine
-	trace   *traceProvider
-	exp     string
-	log     io.Writer
-	step    int
+	created     []*object.VirtualMachine
+	subnetPorts []string
+	trace       *traceProvider
+	exp         string
+	log         io.Writer
+	step        int
 }
 
 func main() {
@@ -191,6 +205,14 @@ func main() {
 		"GVS":  r.runGVS,
 		"GVM":  r.runGVM,
 		"GVB":  r.runGVB,
+
+		"VPCENV": r.runVPCENV,
+		"VPC1":   r.runVPC1,
+		"VPC2":   r.runVPC2,
+		"VPC4":   r.runVPC4,
+		"VPC10":  r.runVPC10,
+		"VPC11":  r.runVPC11,
+		"VPC11R": r.runVPC11R,
 	}
 
 	for _, id := range strings.Split(cfg.exps, ",") {
@@ -375,6 +397,8 @@ func (r *runner) cleanup(ctx context.Context) {
 	}
 
 	r.created = nil
+
+	r.cleanupSubnetPorts(ctx)
 }
 
 // ---------------------------------------------------------------------------

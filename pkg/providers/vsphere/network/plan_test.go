@@ -2195,11 +2195,50 @@ var _ = Describe("Attachment Edit planning", Label(testlabels.API), func() {
 			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
 		})
 
-		It("Spec 021 T026: uses today's rules for NSX-T", func() {
-			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+		DescribeTable("Spec 021 T026: edits an NSX-T adapter as a VPC one",
+			func(kind network.MatchKind) {
+				// NSX-T is taken to behave as VPC (owner decision, 2026-11-30).
+				info := vpcInfo(kind, vpcCard(), nil)
+				info.Interfaces[0].Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+				if kind == network.MatchOrphan {
+					network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
+						parityNCP("old-segment", "eth0", matchExtA, matchMACA),
+					})
+				}
+				in := editInput("eth0")
+				p := plan(info, in)
+
+				Expect(info.Interfaces[0].Match.Kind).To(Equal(kind))
+				Expect(p.Actions[0].Kind).To(Equal(network.ActionEdit))
+				Expect(specOps(p)).To(Equal([]string{"edit:4000"}))
+				card := p.DeviceChanges().Specs()[0].GetVirtualDeviceConfigSpec().Device.(*vimtypes.VirtualVmxnet3)
+				Expect(card.ExternalId).To(Equal(matchExtB))
+				Expect(card.MacAddress).To(Equal(matchMACB))
+				Expect(card.Backing).To(BeIdenticalTo(in.CardBackings["eth0"]))
+				Expect(card.SubnetId).To(BeEmpty())
+			},
+			Entry("Spec 021 T026: unit-number claim", network.MatchUnitNumber),
+			Entry("Spec 021 T026: identity claim", network.MatchIdentity),
+			Entry("Spec 021 T026: orphan claim", network.MatchOrphan),
+		)
+
+		It("Spec 021 T026: uses today's rules for an NSX-T adapter that reports no subnet ID", func() {
+			observed := vpcCard()
+			observed.SubnetId = ""
+			info := vpcInfo(network.MatchUnitNumber, observed, nil)
 			info.Interfaces[0].Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
 			p := plan(info, editInput("eth0"))
 			Expect(p.Actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("Spec 021 T026: uses today's rules for NSX-T when another adapter carries the attachment ID", func() {
+			other := nsxCard(4001, matchExtB, matchMACB)
+			other.UnitNumber = ptr.To[int32](8)
+			info := vpcInfo(network.MatchUnitNumber, vpcCard(), nil)
+			info.Interfaces[0].Provider.Ref.Type = pkgcfg.NetworkProviderTypeNSXT
+			info.Adapters = append(info.Adapters, network.NewObservedAdapterForTest(other))
+			p := plan(info, editInput("eth0"))
+			Expect(p.Actions[0].Kind).ToNot(Equal(network.ActionEdit))
 		})
 
 		It("Spec 021 T026: defers the Edit when the card backing is not resolved", func() {

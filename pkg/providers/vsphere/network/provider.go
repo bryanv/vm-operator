@@ -815,6 +815,18 @@ func decodeVPC(
 		return r
 	}
 
+	// A card without the attachment ID gets an NSX port that no SubnetPort
+	// tracks (research, VPC testbed), so the resource is not Ready until it
+	// is assigned.
+	if subnetPort.Status.Attachment.ID == "" {
+		r.Phase = ResolutionPending
+		r.Reason = ReasonProviderStatusIncomplete
+		r.Message = fmt.Sprintf(
+			"SubnetPort %s/%s is waiting for its attachment ID to be assigned",
+			r.Ref.Namespace, r.Ref.Name)
+		return r
+	}
+
 	backingID, err := normalizeBackingID(ctx, networkID, false, true)
 	if err != nil {
 		return failedWith(r, ReasonBackingNotSupported, err)

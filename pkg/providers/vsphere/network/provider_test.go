@@ -936,6 +936,12 @@ var _ = Describe("Provider status shapes", Label(testlabels.API), func() {
 			phase:        network.ResolutionPending,
 			reason:       network.ReasonProviderStatusIncomplete,
 		}),
+		Entry("VPC ready without an attachment ID", providerStatusCase{
+			providerType: pkgcfg.NetworkProviderTypeVPC,
+			setStatus:    readyVPC(providerTestLSUUID, "00:50:56:AA:BB:CC", ""),
+			phase:        network.ResolutionPending,
+			reason:       network.ReasonProviderStatusIncomplete,
+		}),
 		Entry("VPC with no Ready condition", providerStatusCase{
 			providerType: pkgcfg.NetworkProviderTypeVPC,
 			phase:        network.ResolutionPending,
@@ -1229,6 +1235,7 @@ var _ = Describe("Prepare", Label(testlabels.API), func() {
 		Entry("VPC", pkgcfg.NetworkProviderTypeVPC, "",
 			func(obj ctrlclient.Object) {
 				sp := obj.(*vpcv1alpha1.SubnetPort)
+				sp.Status.Attachment.ID = "attach-1"
 				sp.Status.NetworkInterfaceConfig.LogicalSwitchUUID = providerTestLSUUID
 				sp.Status.Conditions = []vpcv1alpha1.Condition{
 					{Type: vpcv1alpha1.Ready, Status: corev1.ConditionTrue},

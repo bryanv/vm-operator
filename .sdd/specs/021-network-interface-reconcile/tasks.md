@@ -47,6 +47,7 @@ Branch `bryanv/network-interface-hotplug-impl`. Each completed task is one commi
 - Parity after redeploy: an existing Cloud-Init VM is unchanged (key, MAC, IP, conditions).
 - G15: LinuxPrep VM, power off, add an interface, power on → the customization hash changes and vSphere customizes the guest again.
 - G2: a running VM with an interface on a nonexistent network stays running with `VirtualMachineNetworkReady=False/ProviderPending`; power-off succeeds; power-on stays blocked (`PowerStateSynced=False`); removing the interface unblocks power-on, the remaining adapter keeps its key/MAC/IP, and the pending NetOP CR is deleted.
+- VPC, 2026-11-30, with `cb229cb40` (research.md "Supervisor runs with T026"): parity after redeploy; the T026 restore fold on a running VM (one in-place Edit in its own task, annotation removed, Ready), on a powered-off VM (Remove+Add, as before), and with the annotation naming another interface (nothing applied live). The restore was reproduced by recreating a SubnetPort with a pinned MAC, not by an NSX restore.
 - Not verified on hardware: T021/T022 (cleanup on running VMs, Event fix) and T024 (gated). NCP/NSX-T and VPC were not available. Unit numbers are off on that testbed, so numbered paths have vcsim coverage only. No E2E spec added in this effort has been run; all carry `experimental`.
 
 ### Next tasks

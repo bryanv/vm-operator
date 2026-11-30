@@ -480,9 +480,11 @@ type Policy struct {
 	// LiveChanges applies eligible network changes while the VM is powered on.
 	LiveChanges bool
 
-	// EditAttachments enables the broader Edit and Disconnect behavior. When
-	// false, only the legacy edits are planned.
-	EditAttachments bool
+	// ReplaceAttachments applies every attachment change as a Remove+Add at
+	// the same unit number, including today's same-name orphan change, which
+	// is otherwise edited in place with MutableNetworks. The live VPC restore
+	// Edit is not affected.
+	ReplaceAttachments bool
 
 	// InterfaceStatus enables spec-first interface status entries and the new
 	// per-interface status fields.
@@ -505,11 +507,11 @@ type Policy struct {
 func PolicyFromContext(ctx context.Context) Policy {
 	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
-		LiveChanges:     false,
-		EditAttachments: false,
-		InterfaceStatus: on,
-		AdapterTypes:    false,
-		ChangeVersion:   false,
+		LiveChanges:        false,
+		ReplaceAttachments: false,
+		InterfaceStatus:    on,
+		AdapterTypes:       false,
+		ChangeVersion:      false,
 	}
 	if fn, ok := ctx.Value(policyOverrideContextKey).(func(*Policy)); ok && fn != nil {
 		fn(&p)

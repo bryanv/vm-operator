@@ -1,5 +1,7 @@
 # Network Reconciliation State Model
 
+> **Amended 2026-11-30 (feature owner).** Every attachment change on a claimed adapter is applied as a same-unit Remove+Add, live when eligible and otherwise at power-off, so the guest sees a new adapter (spec G3). The only in-place attachment change is the live VPC restore Edit, which keeps the MAC address and provider allocation. Pending replacements are not disconnected and no attachment-operation record is kept (G4, Q7). There is no escape hatch (G9 and Q4 withdrawn). `Policy.EditAttachments` is now `Policy.ReplaceAttachments`, which also turns today's same-name orphan edit into a Remove+Add. Text below that describes an attachment Edit, a Disconnect action, reconnection, the operation record, or the escape hatch is superseded where it conflicts.
+
 This is the proposed internal model for [spec 021](./spec.md). The public per-interface status extension and guest-report policy are specified in [status.md](./status.md). `Bootstrap` remains a separate, late-built value; it does not become part of the network inventory.
 
 ## State ownership
@@ -37,8 +39,8 @@ Eligibility is checked per proposed operation and current power state. Any row t
 | Pending new interface | No hardware known | Wait; reserve the desired entry and provider resource. |
 | Ready desired interface | Exact match, attachment and explicit type agree, no unfinished handoff | NoOp; learn observed MAC without modifying desired identity. An omitted type accepts the observed type. A later guest disconnect alone does not start another handoff. |
 | Ready replacement or cancelled pending replacement | Existing adapter identified; no explicit type mismatch; edit supported | Edit attachment fields and connect in the same reconfigure (`Connected=true` while running, `StartConnected=true`, `AllowGuestControl=true`); preserve unrelated fields. Cancellation first revalidates the current desired allocation. A running VM whose effective MAC changes is not edit-supported: Replace at the same unit when live Remove+Add is eligible, else Deferred to the powered-off Edit. |
-| Ready replacement and escape hatch | Existing adapter identified; remove and add both supported | Replace once at the same unit number using the explicit type or, when omitted, the observed type; clear stale observed association and re-observe after completion. |
-| Pending replacement | Existing adapter identified | Disconnect when supported and retain old backing/resource; automatically connect when the current desired provider CR is ready, in the same reconfigure that applies its attachment. No previous connection settings are saved. Report blocked isolation honestly. |
+| Ready replacement | Existing adapter identified; remove and add both supported in the power state | Replace once at the same unit number using the explicit type or, when omitted, the observed type; re-observe. The live VPC restore claim (`MatchRestored`) is edited in place instead; without `ReplaceAttachments`, today's same-name orphan edit with `MutableNetworks` is kept. |
+| Pending replacement | Existing adapter identified | NoOp: retain the old backing and resource and keep the adapter connected; replace it once the current desired provider resource is ready. |
 | Unchanged attachment temporarily pending | Existing adapter identified | Retain working configuration; report waiting. |
 | Interface removed from desired spec | Hardware association definitive | Remove if eligible; retain provider resource until observed detached. |
 | Any desired interface | Ambiguous mapping or incomplete inventory | Protect candidate adapters; defer affected operations. Never infer removal from a partial ready list. |

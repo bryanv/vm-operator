@@ -353,6 +353,13 @@ func getNCPNetworkInterfaceDevice(
 		return dev, pkgerr.NoRequeueNoErr("waiting for network interface status")
 	}
 
+	// A card without the interface ID gets an NSX port that no
+	// VirtualNetworkInterface tracks, so the device is not built until it is
+	// assigned.
+	if vnetIf.Status.InterfaceID == "" {
+		return dev, pkgerr.NoRequeueErrorf("waiting for interface ID to be assigned")
+	}
+
 	networkID := vnetIf.Status.ProviderStatus.NsxLogicalSwitchID
 	backing, err := getNetworkInterfaceBacking(ctx, vimClient, clusterMoRef, networkID, false, true)
 	if err != nil {
@@ -399,6 +406,12 @@ func getVPCSubnetPortDevice(
 	networkID := subnetPort.Status.NetworkInterfaceConfig.LogicalSwitchUUID
 	if networkID == "" {
 		return dev, pkgerr.NoRequeueErrorf("waiting for logical switch ID to be assigned")
+	}
+
+	// A card without the attachment ID gets an NSX port that no SubnetPort
+	// tracks, so the device is not built until it is assigned.
+	if subnetPort.Status.Attachment.ID == "" {
+		return dev, pkgerr.NoRequeueErrorf("waiting for attachment ID to be assigned")
 	}
 
 	backing, err := getNetworkInterfaceBacking(ctx, vimClient, clusterMoRef, networkID, false, true)

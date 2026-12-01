@@ -330,7 +330,7 @@ func ProposedActions(info *Info, in PlanInput) []Action {
 
 	var actions []Action
 	for _, iface := range info.Interfaces {
-		actions = append(actions, decideInterface(info, iface, in))
+		actions = append(actions, decideInterface(iface, in))
 	}
 	for _, a := range info.Adapters {
 		if action, ok := decideAdapter(info, a); ok {
@@ -468,7 +468,7 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 
 // decideInterface decides the action for one desired interface, before
 // eligibility is considered.
-func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
+func decideInterface(iface InterfaceState, in PlanInput) Action {
 	r := iface.Provider
 	m := iface.Match
 	action := Action{Interface: iface.Spec.Name}

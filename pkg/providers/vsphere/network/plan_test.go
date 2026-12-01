@@ -1773,6 +1773,7 @@ var _ = Describe("Attachment replacement", Label(testlabels.API), func() {
 			network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
 				orphanNetOP("vm-net-a-eth0", "eth0", matchPGA),
 			})
+		default:
 		}
 		network.MatchInterfaces(ctx, info)
 		return info

@@ -1505,35 +1505,63 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 				Expect(card.MacAddress).To(Equal(matchMACB))
 			})
 
-			DescribeTable("defers a live Add without an attachment ID",
-				func(extID network.FieldIntent) {
-					p := matchAndPlan(ctx, matchInfo([]network.InterfaceState{nsxIface("eth0", extID)}), nsxInput())
+			DescribeTable("Spec 020 T028: defers an Add without an attachment ID in every power state",
+				func(extID network.FieldIntent, poweredOn bool) {
+					in := poweredOffInput("eth0")
+					if poweredOn {
+						in = nsxInput()
+					}
+					p := matchAndPlan(ctx, matchInfo([]network.InterfaceState{nsxIface("eth0", extID)}), in)
 					Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
 					Expect(p.Actions[0].Proposed).To(Equal(network.ActionAdd))
+					Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonAttachmentIDUnknown))
 					Expect(p.Actions[0].Message).To(ContainSubstring(
-						`the NSX attachment ID of network interface "eth0" is not known`))
+						`waits until the NSX attachment ID of network interface "eth0" is known`))
 					Expect(calls).To(BeZero())
 				},
-				Entry("Keep", keepIntent),
-				Entry("Set to an empty value", setIntent("")),
+				Entry("Keep, powered on", keepIntent, true),
+				Entry("Set to an empty value, powered on", setIntent(""), true),
+				Entry("Keep, powered off", keepIntent, false),
+				Entry("Set to an empty value, powered off", setIntent(""), false),
 			)
 
-			It("defers a live Add whose attachment ID an observed adapter carries", func() {
-				// The adapter is claimed by eth1, which keeps it, so eth0 is
-				// an Add that would duplicate the attachment ID.
-				eth1 := nsxIface("eth1", setIntent(matchExtA))
-				eth1.Provider.Target.MAC.Pinned = matchMACA
-				info := matchInfo(
-					[]network.InterfaceState{nsxIface("eth0", setIntent(matchExtA)), eth1},
-					nsxCard(4000, matchExtA, matchMACA))
-				in := nsxInput()
-				in.CardBackings = pgBackings("eth0", "eth1")
-				p := matchAndPlan(ctx, info, in)
+			DescribeTable("Spec 020 T028: defers an Add whose attachment ID an observed adapter carries",
+				func(poweredOn bool) {
+					// The adapter is claimed by eth1, which keeps it, so eth0 is
+					// an Add that would duplicate the attachment ID.
+					eth1 := nsxIface("eth1", setIntent(matchExtA))
+					eth1.Provider.Target.MAC.Pinned = matchMACA
+					info := matchInfo(
+						[]network.InterfaceState{nsxIface("eth0", setIntent(matchExtA)), eth1},
+						nsxCard(4000, matchExtA, matchMACA))
+					in := poweredOffInput("eth0", "eth1")
+					if poweredOn {
+						in = nsxInput()
+						in.CardBackings = pgBackings("eth0", "eth1")
+					}
+					p := matchAndPlan(ctx, info, in)
 
-				Expect(p.Actions[0].Interface).To(Equal("eth0"))
-				Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
-				Expect(p.Actions[0].Message).To(ContainSubstring(
-					`adapter 4000 already carries the NSX attachment ID of network interface "eth0"`))
+					Expect(p.Actions[0].Interface).To(Equal("eth0"))
+					Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
+					Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonAttachmentIDInUse))
+					Expect(p.Actions[0].Message).To(ContainSubstring(
+						`adapter 4000 already carries the NSX attachment ID of network interface "eth0"`))
+				},
+				Entry("powered on", true),
+				Entry("powered off", false),
+			)
+
+			It("Spec 020 T028: allows a Replace whose own adapter carries the attachment ID", func() {
+				// The adapter is replaced in the same task, so the new card may
+				// reuse its attachment ID (research, VPC testbed).
+				info := matchInfo(
+					[]network.InterfaceState{nsxIface("eth0", setIntent(matchExtA))},
+					nsxCard(4000, matchExtA, matchMACA))
+				p := matchAndPlan(ctx, info, poweredOffInput("eth0"))
+				Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace"}))
+				Expect(specOps(p)).To(Equal([]string{
+					"remove:4000", fmt.Sprintf("add:%d", p.Actions[0].DeviceKey),
+				}))
 			})
 		})
 

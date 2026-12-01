@@ -103,6 +103,14 @@ const (
 	// PlanReasonDeviceChangeFailed is used when the device change for an
 	// action could not be composed.
 	PlanReasonDeviceChangeFailed = "DeviceChangeFailed"
+
+	// PlanReasonAttachmentIDUnknown is used when an NSX adapter would be
+	// added without its attachment ID.
+	PlanReasonAttachmentIDUnknown = "AttachmentIDUnknown"
+
+	// PlanReasonAttachmentIDInUse is used when an NSX adapter would be added
+	// with an attachment ID that another observed adapter carries.
+	PlanReasonAttachmentIDInUse = "AttachmentIDInUse"
 )
 
 // Action is one planned outcome for a desired interface or for an observed
@@ -637,6 +645,10 @@ func deferIfBlocked(
 		return action
 	}
 
+	if d, ok := deferNSXAttachment(info, action); ok {
+		return d
+	}
+
 	switch in.PowerState {
 	case vimtypes.VirtualMachinePowerStatePoweredOff:
 	case vimtypes.VirtualMachinePowerStatePoweredOn:
@@ -685,11 +697,9 @@ func deferIfBlocked(
 //   - VDS, named, NSX VPC, and NSX-T networks are validated live (research
 //     R1, R5, R14, and the VPC testbed; NSX-T is taken to behave as VPC, its
 //     other flavor), so an Add or Remove waits for power-off only when the
-//     configured provider or a desired interface's provider is unknown. An
-//     NSX adapter is never added live without its attachment ID, which gives
-//     it an NSX port that no provider resource tracks, or with an attachment
-//     ID that an observed adapter carries, which takes over that adapter's
-//     NSX port (VPC testbed). SR-IOV is not validated, so an SR-IOV adapter
+//     configured provider or a desired interface's provider is unknown. The
+//     NSX attachment ID rules apply in every power state
+//     (deferNSXAttachment). SR-IOV is not validated, so an SR-IOV adapter
 //     is never added or removed live. SR-IOV adapters also report
 //     plugAndPlay=false, but hotRemoveSupported=true.
 //
@@ -769,8 +779,8 @@ func deferLive(
 }
 
 // liveValidated reports whether action is a change of a kind that has been
-// validated live: on a known network provider, not on an SR-IOV adapter, and
-// for an NSX adapter, with an attachment ID that no observed adapter carries.
+// validated live: on a known network provider and not on an SR-IOV adapter.
+// The NSX attachment ID rules apply in every power state (deferNSXAttachment).
 func liveValidated(info *Info, action Action, in PlanInput) Verdict {
 	known := func(t pkgcfg.NetworkProviderType) bool {
 		switch t {
@@ -789,28 +799,6 @@ func liveValidated(info *Info, action Action, in PlanInput) Verdict {
 				iface.Spec.Name, t)
 		}
 	}
-	if action.Kind == ActionAdd {
-		for _, iface := range info.Interfaces {
-			if iface.Spec.Name != action.Interface {
-				continue
-			}
-			t := iface.Provider.Target
-			if t == nil || t.Backing.Kind != BackingKindNSXSegment {
-				break
-			}
-			id := t.ExternalID
-			if id.Op != IntentSet || id.Value == "" {
-				return unsupported("the NSX attachment ID of network interface %q is not known", iface.Spec.Name)
-			}
-			for _, a := range info.Adapters {
-				if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value == id.Value {
-					return unsupported("adapter %d already carries the NSX attachment ID of network interface %q",
-						a.Key, iface.Spec.Name)
-				}
-			}
-			break
-		}
-	}
 	if action.Kind == ActionRemove {
 		for _, a := range info.Adapters {
 			if a.Key == action.Adapter {
@@ -822,6 +810,52 @@ func liveValidated(info *Info, action Action, in PlanInput) Verdict {
 		}
 	}
 	return Verdict{Supported: true}
+}
+
+// deferNSXAttachment defers an Add or Replace that would give an NSX
+// adapter no attachment ID, or one that another observed adapter carries, in
+// any power state. A card without its attachment ID gets an NSX port that no
+// provider resource tracks, and a second card with an attachment ID in use
+// takes over that card's NSX port and leaves it dead (research, VPC testbed;
+// NSX-T is taken to behave as VPC). The adapter that a Replace removes in the
+// same task does not count: a Remove+Add that reuses an attachment works
+// because the Remove is in the same task. Any other adapter that carries the
+// ID and is being removed is gone on a later pass, so the action converges
+// then.
+func deferNSXAttachment(info *Info, action Action) (Action, bool) {
+	switch action.Kind {
+	case ActionAdd, ActionReplace:
+	case ActionNoOp, ActionEdit, ActionRemove, ActionDeferred:
+		return action, false
+	}
+
+	for _, iface := range info.Interfaces {
+		if iface.Spec.Name != action.Interface {
+			continue
+		}
+		t := iface.Provider.Target
+		if t == nil || t.Backing.Kind != BackingKindNSXSegment {
+			return action, false
+		}
+		id := t.ExternalID
+		if id.Op != IntentSet || id.Value == "" {
+			return deferred(action, PlanReasonAttachmentIDUnknown, fmt.Sprintf(
+				"%s waits until the NSX attachment ID of network interface %q is known",
+				action.Message, iface.Spec.Name)), true
+		}
+		for _, a := range info.Adapters {
+			if action.Kind == ActionReplace && a.Key == action.Adapter {
+				continue
+			}
+			if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value == id.Value {
+				return deferred(action, PlanReasonAttachmentIDInUse, fmt.Sprintf(
+					"%s waits because adapter %d already carries the NSX attachment ID of network interface %q",
+					action.Message, a.Key, iface.Spec.Name)), true
+			}
+		}
+		return action, false
+	}
+	return action, false
 }
 
 func deferred(action Action, reason, message string) Action {

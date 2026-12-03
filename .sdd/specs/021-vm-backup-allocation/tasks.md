@@ -42,3 +42,14 @@ Methodology per `897e5be57`: identical harnesses, alternating five samples of `1
 - Baseline case: base 1,228,689 B/op / 15,152 allocs/op; branch 1,230,184 B/op / 15,146 allocs/op. Bytes are within run-to-run noise (≈+0.1%), allocations −6/op. Expected: the baseline fixture has no PVC disk data, so the change short-circuits on the empty-payload path.
 - GuestNetwork10PVCs case: base 4,663,393 B/op / 48,217 allocs/op; branch 3,613,804 B/op / 48,199 allocs/op. Saves 1,049,589 B/op (22.5%) and 18 allocs/op. The byte saving matches the ~1.08 MB/update gzip+base64 encoding claim from the `897e5be57` profile. The allocation *count* barely moves because the removed work is a handful of large buffers (gzip window/hash, base64 string), not many small objects.
 - Runtime deltas are within noise (<1%) and do not establish a speed improvement; these are allocation-churn measurements.
+
+## CPU profile comparison (follow-up to T015)
+
+CPU profiles of the GuestNetwork10PVCs case, 2000 measured updates per version (single run each):
+
+- Total CPU samples: base 14.72 s vs branch 13.73 s (≈11.6 s wall, all threads) — about −6.7%.
+- GC marking (`runtime.gcDrain`, cumulative): 3.30 s (22.4% of samples) vs 2.33 s (17.0%) — roughly 0.5 ms of GC CPU saved per update.
+- Allocator (`runtime.mallocgc`, cumulative): 0.24 s vs 0.13 s.
+- No `compress/flate`, `gzip`, or `base64` symbols appear in either profile: the removed encode was allocation-heavy (a default-level flate compressor allocates on the order of a megabyte of window/hash tables per writer) but not CPU-heavy by itself, so the CPU saving materializes entirely as reduced GC work.
+- Interpretation: per-reconcile wall-clock latency is unchanged; the win is reclaimed CPU capacity (GC runs concurrently on other Ps) and steadier latency under fleet-wide reconcile load.
+- Caveat: single profile pair; the A/B medians above are the reliable numbers, while the CPU delta is mechanistically tied to the measured allocation cut but measured once.

@@ -1550,8 +1550,12 @@ func (vs *vSphereVMProvider) reconcileBackupState(
 		VcVM:                vcVM,
 		DiskUUIDToPVC:       diskUUIDToPVC,
 		AdditionalResources: additionalResources,
-		BackupVersion:       fmt.Sprint(time.Now().UnixMilli()),
-		ClassicDiskUUIDs:    GetAttachedClassicDiskUUIDs(vmCtx),
+		// The backup version is computed only if the backup ends up writing
+		// to the VM's ExtraConfig.
+		NextBackupVersion: func() string {
+			return fmt.Sprint(time.Now().UnixMilli())
+		},
+		ClassicDiskUUIDs: GetAttachedClassicDiskUUIDs(vmCtx),
 	}
 
 	return virtualmachine.BackupVirtualMachine(backupOpts)

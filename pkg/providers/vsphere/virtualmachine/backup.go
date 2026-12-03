@@ -38,8 +38,21 @@ type BackupVirtualMachineOptions struct {
 	VcVM                *object.VirtualMachine
 	DiskUUIDToPVC       map[string]corev1.PersistentVolumeClaim
 	AdditionalResources []client.Object
-	BackupVersion       string
-	ClassicDiskUUIDs    map[string]struct{}
+	// NextBackupVersion returns the version to stamp when the backup writes
+	// to the VM's ExtraConfig. It is invoked at most once and only when a
+	// write is actually performed, so a reconcile that finds the backup
+	// up-to-date does not compute a version. It is required when the
+	// VMIncrementalRestore FSS is enabled.
+	NextBackupVersion func() string
+	ClassicDiskUUIDs  map[string]struct{}
+}
+
+// nextBackupVersion returns the backup version to stamp for a write.
+func (opts BackupVirtualMachineOptions) nextBackupVersion() string {
+	if opts.NextBackupVersion == nil {
+		return ""
+	}
+	return opts.NextBackupVersion()
 }
 
 var ErrBackingUp = pkgerr.NoRequeueNoErr("backed up vm")
@@ -125,16 +138,28 @@ func BackupVirtualMachine(opts BackupVirtualMachineOptions) (result error) {
 		})
 	}
 
-	pvcDiskData, classicDiskData, err := getDesiredDiskDataForBackup(opts)
+	pvcDiskDataJSON, classicDiskDataJSON, err := getDesiredDiskDataJSONForBackup(opts)
 	if err != nil {
 		opts.VMCtx.Logger.Error(err, "failed to get disk data for backup")
 		return err
 	}
 
 	curPvcDiskData, _ := curExCfg.GetString(backupapi.PVCDiskDataExtraConfigKey)
-	if pvcDiskData == curPvcDiskData {
+	pvcDiskDataUpToDate, err := isDiskDataBackupUpToDate(curPvcDiskData, pvcDiskDataJSON)
+	if err != nil {
+		// The stored value cannot be decoded, so it is treated as stale and
+		// rewritten below rather than failing the backup.
+		opts.VMCtx.Logger.Info("Stored PVC disk data backup is undecodable, rewriting it",
+			"error", err.Error())
+	}
+	if pvcDiskDataUpToDate {
 		opts.VMCtx.Logger.V(4).Info("Skipping PVC disk data backup as unchanged")
 	} else {
+		pvcDiskData, err := encodeDiskDataForBackup(pvcDiskDataJSON)
+		if err != nil {
+			opts.VMCtx.Logger.Error(err, "failed to encode PVC disk data for backup")
+			return err
+		}
 		ecToUpdate = append(ecToUpdate, &vimtypes.OptionValue{
 			Key:   backupapi.PVCDiskDataExtraConfigKey,
 			Value: pvcDiskData,
@@ -143,15 +168,31 @@ func BackupVirtualMachine(opts BackupVirtualMachineOptions) (result error) {
 
 	if pkgcfg.FromContext(opts.VMCtx).Features.VMIncrementalRestore {
 		curClassDiskData, _ := curExCfg.GetString(backupapi.ClassicDiskDataExtraConfigKey)
-		if classicDiskData == curClassDiskData {
+		classicDiskDataUpToDate, err := isDiskDataBackupUpToDate(curClassDiskData, classicDiskDataJSON)
+		if err != nil {
+			// Same as above: an undecodable stored value is rewritten.
+			opts.VMCtx.Logger.Info("Stored classic disk data backup is undecodable, rewriting it",
+				"error", err.Error())
+		}
+		if classicDiskDataUpToDate {
 			opts.VMCtx.Logger.V(4).Info("Skipping classic disk data backup as unchanged")
 		} else {
+			classicDiskData, err := encodeDiskDataForBackup(classicDiskDataJSON)
+			if err != nil {
+				opts.VMCtx.Logger.Error(err, "failed to encode classic disk data for backup")
+				return err
+			}
 			ecToUpdate = append(ecToUpdate, &vimtypes.OptionValue{
 				Key:   backupapi.ClassicDiskDataExtraConfigKey,
 				Value: classicDiskData,
 			})
 		}
 	}
+
+	// The new backup version is computed only when this reconcile writes to
+	// the VM's ExtraConfig, and only when the VMIncrementalRestore FSS is
+	// enabled.
+	var backupVersion string
 
 	if pkgcfg.FromContext(opts.VMCtx).Features.VMIncrementalRestore {
 		curBackup, _ := curExCfg.GetString(backupapi.VMResourceYAMLExtraConfigKey)
@@ -167,15 +208,17 @@ func BackupVirtualMachine(opts BackupVirtualMachineOptions) (result error) {
 		// - the current backup's extraConfig keys are not in sync with existing resource data.
 		backupVersionAnnotation, ok := opts.VMCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation]
 		if (!ok || backupVersionAnnotation == "") || len(ecToUpdate) != 0 || !vmBackupInSync {
+			backupVersion = opts.nextBackupVersion()
+
 			ecToUpdate = append(ecToUpdate, &vimtypes.OptionValue{
 				Key:   backupapi.BackupVersionExtraConfigKey,
-				Value: opts.BackupVersion,
+				Value: backupVersion,
 			})
 
 			// Update the VMResourceYAMLExtraConfigKey to account for the new backup version annotation
 			// Use a copy of the VM object since the actual VM obj will be annotated if and once reconfigure succeeds.
 			copyVM := opts.VMCtx.VM.DeepCopy()
-			setBackupVersionAnnotation(copyVM, opts.BackupVersion)
+			setBackupVersionAnnotation(copyVM, backupVersion)
 
 			// Trim certain fields such as last applied configuration,
 			// managed fields and Status subresource from the payload.
@@ -211,8 +254,13 @@ func BackupVirtualMachine(opts BackupVirtualMachineOptions) (result error) {
 	}
 
 	if len(ecToUpdate) != 0 {
+		// Log only the changed keys at this level; the stored values are
+		// large, encoded payloads.
 		opts.VMCtx.Logger.Info("Updating VM ExtraConfig with latest backup data",
+			"ExtraConfigKeysToUpdate", optionValueKeys(ecToUpdate))
+		opts.VMCtx.Logger.V(4).Info("Updating VM ExtraConfig with latest backup data",
 			"ExtraConfigToUpdate", ecToUpdate)
+
 		configSpec := &vimtypes.VirtualMachineConfigSpec{
 			ExtraConfig: ecToUpdate,
 		}
@@ -230,9 +278,9 @@ func BackupVirtualMachine(opts BackupVirtualMachineOptions) (result error) {
 
 		// Set the VirtualMachine's backup version annotation once reconfigure succeeds.
 		if pkgcfg.FromContext(opts.VMCtx).Features.VMIncrementalRestore {
-			setBackupVersionAnnotation(opts.VMCtx.VM, opts.BackupVersion)
+			setBackupVersionAnnotation(opts.VMCtx.VM, backupVersion)
 			c := conditions.TrueCondition(vmopv1.VirtualMachineBackupUpToDateCondition)
-			c.Message = fmt.Sprintf("Backup version: %s", opts.BackupVersion)
+			c.Message = fmt.Sprintf("Backup version: %s", backupVersion)
 			conditions.Set(opts.VMCtx.VM, c)
 		}
 
@@ -434,7 +482,13 @@ func getBackupResourceVersions(ecResourceData string) (map[string]string, error)
 	return resourceVersions, nil
 }
 
-func getDesiredDiskDataForBackup(opts BackupVirtualMachineOptions) (string, string, error) {
+// getDesiredDiskDataJSONForBackup returns the JSON of the VM's PVC and classic
+// disk data as it should be stored in the VM's ExtraConfig, i.e. the payload
+// before it is gzipped and base64 encoded. An empty string means there is no
+// data to back up for that disk type, which removes the respective ExtraConfig
+// key. The classic disk data JSON is returned only when the
+// VMIncrementalRestore FSS is enabled.
+func getDesiredDiskDataJSONForBackup(opts BackupVirtualMachineOptions) (string, string, error) {
 
 	deviceList := object.VirtualDeviceList(opts.VMCtx.MoVM.Config.Hardware.Device)
 
@@ -463,33 +517,75 @@ func getDesiredDiskDataForBackup(opts BackupVirtualMachineOptions) (string, stri
 		}
 	}
 
-	var pvcDiskDataBackup string
+	var pvcDiskDataJSON string
 	if len(pvcDiskData) > 0 {
-		pvcDiskDataJSON, err := json.Marshal(pvcDiskData)
+		jsonData, err := json.Marshal(pvcDiskData)
 		if err != nil {
 			return "", "", err
 		}
-		pvcDiskDataBackup, err = pkgutil.EncodeGzipBase64(string(pvcDiskDataJSON))
-		if err != nil {
-			return "", "", err
-		}
+		pvcDiskDataJSON = string(jsonData)
 	}
 
-	var classicDiskDataBackup string
+	var classicDiskDataJSON string
 	if len(classicDiskData) > 0 {
 		if pkgcfg.FromContext(opts.VMCtx).Features.VMIncrementalRestore {
-			classicDiskDataJSON, err := json.Marshal(classicDiskData)
+			jsonData, err := json.Marshal(classicDiskData)
 			if err != nil {
 				return "", "", err
 			}
-			classicDiskDataBackup, err = pkgutil.EncodeGzipBase64(string(classicDiskDataJSON))
-			if err != nil {
-				return "", "", err
-			}
+			classicDiskDataJSON = string(jsonData)
 		}
 	}
 
-	return pvcDiskDataBackup, classicDiskDataBackup, nil
+	return pvcDiskDataJSON, classicDiskDataJSON, nil
+}
+
+// isDiskDataBackupUpToDate reports whether the given disk data JSON, which is
+// the payload the backup would store, matches the value currently stored in
+// the VM's ExtraConfig for a disk data key. The stored value is decoded with
+// pkgutil.TryToDecodeBase64Gzip before the comparison, so the gzip+base64
+// bytes themselves are never compared; a stored value that is neither base64
+// nor gzipped decodes to itself and thus compares equal to the plaintext JSON.
+//
+// An empty desired payload is up-to-date only when nothing is stored for the
+// key. A stored value that cannot be decoded is reported as an error with
+// false; the caller treats that as stale data to rewrite rather than failing
+// the backup.
+func isDiskDataBackupUpToDate(storedECValue, desiredJSON string) (bool, error) {
+	if desiredJSON == "" {
+		// There is nothing to back up, so the key must be absent.
+		return storedECValue == "", nil
+	}
+
+	decoded, err := pkgutil.TryToDecodeBase64Gzip([]byte(storedECValue))
+	if err != nil {
+		return false, err
+	}
+
+	return decoded == desiredJSON, nil
+}
+
+// encodeDiskDataForBackup gzips and base64 encodes the given disk data JSON
+// for storage in the VM's ExtraConfig. An empty payload returns an empty
+// value, which removes the respective key from the ExtraConfig.
+func encodeDiskDataForBackup(desiredJSON string) (string, error) {
+	if desiredJSON == "" {
+		return "", nil
+	}
+
+	return pkgutil.EncodeGzipBase64(desiredJSON)
+}
+
+// optionValueKeys returns the keys of the given ExtraConfig options.
+func optionValueKeys(options pkgutil.OptionValues) []string {
+	keys := make([]string, 0, len(options))
+	for i := range options {
+		if optVal := options[i].GetOptionValue(); optVal != nil {
+			keys = append(keys, optVal.Key)
+		}
+	}
+
+	return keys
 }
 
 func setBackupVersionAnnotation(vm *vmopv1.VirtualMachine, version string) {

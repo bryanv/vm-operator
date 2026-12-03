@@ -92,7 +92,7 @@ func (vm *VirtualMachine) Reconfigure(
 	}
 
 	logger := pkglog.FromContextOrDefault(ctx)
-	logger.Info("Reconfiguring VM", "configSpec", pkgutil.SafeConfigSpecToString(configSpec))
+	logger.V(4).Info("Reconfiguring VM", "configSpec", pkgutil.SafeConfigSpecToString(configSpec))
 
 	reconfigureTask, err := vm.vcVirtualMachine.Reconfigure(ctx, *configSpec)
 	if err != nil {

@@ -5,6 +5,9 @@
 package virtualmachine_test
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 
@@ -125,7 +128,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT1
+							backupOpts.NextBackupVersion = func() string { return vT1 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -185,7 +188,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -248,7 +251,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -309,7 +312,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -374,7 +377,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(Succeed())
@@ -449,7 +452,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -512,7 +515,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -581,7 +584,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(Succeed())
@@ -616,7 +619,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT1
+							backupOpts.NextBackupVersion = func() string { return vT1 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -692,7 +695,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT2
+							backupOpts.NextBackupVersion = func() string { return vT2 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -728,7 +731,7 @@ func backupTests() {
 						}
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT2
+							backupOpts.NextBackupVersion = func() string { return vT2 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -739,7 +742,7 @@ func backupTests() {
 						backupOpts.DiskUUIDToPVC = nil
 
 						if IncrementalRestore {
-							backupOpts.BackupVersion = vT3
+							backupOpts.NextBackupVersion = func() string { return vT3 }
 						}
 
 						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -749,6 +752,233 @@ func backupTests() {
 						if IncrementalRestore {
 							verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.BackupVersionExtraConfigKey, vT3, false)
 							Expect(vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation]).To(Equal(vT3))
+						}
+					})
+				})
+
+				Context("When PVC disk data already exists in ExtraConfig", func() {
+
+					var (
+						diskUUIDToPVC map[string]corev1.PersistentVolumeClaim
+						desiredJSON   string
+					)
+
+					// pvcDiskDataJSON returns the JSON payload of the given disk
+					// data, i.e. the data that is stored in the ExtraConfig once it
+					// is gzipped and base64 encoded.
+					pvcDiskDataJSON := func(diskData []backupapi.PVCDiskData) string {
+						jsonData, err := json.Marshal(diskData)
+						Expect(err).NotTo(HaveOccurred())
+						return string(jsonData)
+					}
+
+					// gzipEncode returns the stored format of the given payload.
+					gzipEncode := func(payload string) string {
+						encoded, err := pkgutil.EncodeGzipBase64(payload)
+						Expect(err).NotTo(HaveOccurred())
+						return encoded
+					}
+
+					// corruptGzipEncode returns a gzip and base64 encoded payload
+					// whose gzip trailer is damaged, i.e. a value that cannot be
+					// decoded at all.
+					corruptGzipEncode := func(payload string) string {
+						var zbuf bytes.Buffer
+						zw := gzip.NewWriter(&zbuf)
+						_, err := zw.Write([]byte(payload))
+						Expect(err).NotTo(HaveOccurred())
+						Expect(zw.Close()).To(Succeed())
+
+						gzipped := zbuf.Bytes()
+						gzipped[len(gzipped)-1] ^= 0xff
+
+						return base64.StdEncoding.EncodeToString(gzipped)
+					}
+
+					// storePVCDiskData stores the given raw value for the PVC disk
+					// data key in the VM's ExtraConfig, then refreshes the VM's
+					// properties so the backup sees the stored value.
+					storePVCDiskData := func(rawVal string) {
+						_, err := vcVM.Reconfigure(vmCtx, vimtypes.VirtualMachineConfigSpec{
+							ExtraConfig: []vimtypes.BaseOptionValue{
+								&vimtypes.OptionValue{
+									Key:   backupapi.PVCDiskDataExtraConfigKey,
+									Value: rawVal,
+								},
+							},
+						})
+						Expect(err).NotTo(HaveOccurred())
+
+						err = vcVM.Properties(vmCtx, vcVM.Reference(), vsphere.VMUpdatePropertiesSelector, &vmCtx.MoVM)
+						Expect(err).NotTo(HaveOccurred())
+					}
+
+					// newBackupOpts returns the backup options for the currently
+					// attached PVC disks. It must be invoked after the desired
+					// disk data and the stored ExtraConfig are in place.
+					newBackupOpts := func() virtualmachine.BackupVirtualMachineOptions {
+						backupOpts := virtualmachine.BackupVirtualMachineOptions{
+							VMCtx:         vmCtx,
+							VcVM:          vcVM,
+							DiskUUIDToPVC: diskUUIDToPVC,
+						}
+
+						if IncrementalRestore {
+							backupOpts.NextBackupVersion = func() string { return vT2 }
+						}
+
+						return backupOpts
+					}
+
+					JustBeforeEach(func() {
+						if IncrementalRestore {
+							vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation] = vT1
+						}
+
+						// Back up the current VM's YAML so that only the disk data
+						// drives the backup in the following tests.
+						vmYAML := getExpectedBackupObjectYAML(vmCtx.VM.DeepCopy())
+						vmYAMLEncoded, err := pkgutil.EncodeGzipBase64(vmYAML)
+						Expect(err).NotTo(HaveOccurred())
+
+						extraConfig := []vimtypes.BaseOptionValue{
+							&vimtypes.OptionValue{
+								Key:   backupapi.VMResourceYAMLExtraConfigKey,
+								Value: vmYAMLEncoded,
+							},
+						}
+
+						if IncrementalRestore {
+							extraConfig = append(extraConfig, &vimtypes.OptionValue{
+								Key:   backupapi.BackupVersionExtraConfigKey,
+								Value: vT1,
+							})
+						}
+
+						_, err = vcVM.Reconfigure(vmCtx, vimtypes.VirtualMachineConfigSpec{
+							ExtraConfig: extraConfig,
+						})
+						Expect(err).NotTo(HaveOccurred())
+
+						dummyPVC := builder.DummyPersistentVolumeClaim()
+						diskUUIDToPVC = map[string]corev1.PersistentVolumeClaim{
+							vcSimDiskUUID: *dummyPVC,
+						}
+
+						desiredJSON = pvcDiskDataJSON([]backupapi.PVCDiskData{
+							{
+								FileName:    vcSimDiskFileName,
+								PVCName:     dummyPVC.Name,
+								AccessModes: backupapi.ToPersistentVolumeAccessModes(dummyPVC.Spec.AccessModes),
+								UUID:        vcSimDiskUUID,
+							},
+						})
+					})
+
+					It("Should not rewrite the PVC disk data when the stored data is up-to-date", func() {
+						storedVal := gzipEncode(desiredJSON)
+						storePVCDiskData(storedVal)
+
+						// Nothing changed, so there is no backup to write.
+						Expect(virtualmachine.BackupVirtualMachine(newBackupOpts())).To(Succeed())
+
+						// The raw value is untouched, which means the key was not
+						// part of a reconfigure.
+						Expect(getRawExtraConfigValue(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey)).To(Equal(storedVal))
+						verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey, desiredJSON, true)
+
+						if IncrementalRestore {
+							// The backup version is unchanged since nothing was written.
+							verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.BackupVersionExtraConfigKey, vT1, false)
+							Expect(vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation]).To(Equal(vT1))
+						}
+					})
+
+					It("Should not rewrite the PVC disk data when the stored plaintext JSON is up-to-date", func() {
+						// An uncompressed payload decodes to itself, so it is
+						// considered up-to-date even though it is not in the
+						// stored format.
+						storePVCDiskData(desiredJSON)
+
+						Expect(virtualmachine.BackupVirtualMachine(newBackupOpts())).To(Succeed())
+
+						// The stored value was not replaced with the encoded form.
+						Expect(getRawExtraConfigValue(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey)).To(Equal(desiredJSON))
+
+						if IncrementalRestore {
+							verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.BackupVersionExtraConfigKey, vT1, false)
+						}
+					})
+
+					It("Should rewrite the PVC disk data when the stored data is corrupt", func() {
+						storePVCDiskData(corruptGzipEncode(desiredJSON))
+
+						Expect(virtualmachine.BackupVirtualMachine(newBackupOpts())).To(MatchError(virtualmachine.ErrBackingUp))
+
+						// The corrupt value is replaced with the encoded desired data.
+						verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey, desiredJSON, true)
+
+						if IncrementalRestore {
+							verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.BackupVersionExtraConfigKey, vT2, false)
+							Expect(vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation]).To(Equal(vT2))
+						}
+					})
+
+					It("Should rewrite the PVC disk data when the stored data is not decodable disk data", func() {
+						// Base64 encoded bytes that are neither gzipped nor JSON.
+						storePVCDiskData(base64.StdEncoding.EncodeToString([]byte("not-disk-data")))
+
+						Expect(virtualmachine.BackupVirtualMachine(newBackupOpts())).To(MatchError(virtualmachine.ErrBackingUp))
+
+						verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey, desiredJSON, true)
+					})
+
+					It("Should rewrite the PVC disk data when the PVC access modes change", func() {
+						storedJSON := pvcDiskDataJSON([]backupapi.PVCDiskData{
+							{
+								FileName:    vcSimDiskFileName,
+								PVCName:     diskUUIDToPVC[vcSimDiskUUID].Name,
+								AccessModes: backupapi.ToPersistentVolumeAccessModes([]corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}),
+								UUID:        vcSimDiskUUID,
+							},
+						})
+						storePVCDiskData(gzipEncode(storedJSON))
+
+						// Simulate the PVC's access modes changing after the last backup.
+						pvc := diskUUIDToPVC[vcSimDiskUUID]
+						pvc.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{
+							corev1.ReadWriteOnce,
+							corev1.ReadOnlyMany,
+						}
+						diskUUIDToPVC[vcSimDiskUUID] = pvc
+
+						Expect(virtualmachine.BackupVirtualMachine(newBackupOpts())).To(MatchError(virtualmachine.ErrBackingUp))
+
+						expectedJSON := pvcDiskDataJSON([]backupapi.PVCDiskData{
+							{
+								FileName:    vcSimDiskFileName,
+								PVCName:     pvc.Name,
+								AccessModes: backupapi.ToPersistentVolumeAccessModes(pvc.Spec.AccessModes),
+								UUID:        vcSimDiskUUID,
+							},
+						})
+						verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey, expectedJSON, true)
+					})
+
+					It("Should clear the PVC disk data when no PVC disks are attached anymore", func() {
+						storePVCDiskData(gzipEncode(desiredJSON))
+
+						backupOpts := newBackupOpts()
+						backupOpts.DiskUUIDToPVC = nil
+
+						Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
+
+						// An empty value removes the key from the ExtraConfig.
+						verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.PVCDiskDataExtraConfigKey, "", true)
+
+						if IncrementalRestore {
+							verifyBackupDataInExtraConfig(ctx, vcVM, backupapi.BackupVersionExtraConfigKey, vT2, false)
+							Expect(vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation]).To(Equal(vT2))
 						}
 					})
 				})
@@ -790,9 +1020,9 @@ func backupTests() {
 							// simulate current annotation is at latest version t3.
 							vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation] = vT3
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: "1004",
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return "1004" },
 							}
 
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(Succeed())
@@ -812,9 +1042,9 @@ func backupTests() {
 							// current annotation is at an older version t1.
 							vmCtx.VM.Annotations[vmopv1.VirtualMachineBackupVersionAnnotation] = vT1
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: "1004",
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return "1004" },
 							}
 
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -859,9 +1089,9 @@ func backupTests() {
 
 						It("try backup", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: vT3,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return vT3 },
 							}
 
 							// won't err to retry later since versions match and backup was tried
@@ -903,9 +1133,9 @@ func backupTests() {
 
 						It("do backup", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: vT2,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return vT2 },
 							}
 
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -947,9 +1177,9 @@ func backupTests() {
 
 						It("backup fails", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: vT2,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return vT2 },
 							}
 
 							err := virtualmachine.BackupVirtualMachine(backupOpts)
@@ -992,9 +1222,9 @@ func backupTests() {
 
 						It("backup fails", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:         vmCtx,
-								VcVM:          vcVM,
-								BackupVersion: vT2,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								NextBackupVersion: func() string { return vT2 },
 							}
 
 							err := virtualmachine.BackupVirtualMachine(backupOpts)
@@ -1025,10 +1255,10 @@ func backupTests() {
 					When("VM has classic disks attached", func() {
 						It("Should backup classic disk data", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:            vmCtx,
-								VcVM:             vcVM,
-								ClassicDiskUUIDs: map[string]struct{}{vcSimDiskUUID: {}},
-								BackupVersion:    vT1,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								ClassicDiskUUIDs:  map[string]struct{}{vcSimDiskUUID: {}},
+								NextBackupVersion: func() string { return vT1 },
 							}
 
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
@@ -1049,10 +1279,10 @@ func backupTests() {
 					When("VM already has classic disk data backup in ExtraConfig", func() {
 						JustBeforeEach(func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:            vmCtx,
-								VcVM:             vcVM,
-								ClassicDiskUUIDs: map[string]struct{}{vcSimDiskUUID: {}},
-								BackupVersion:    vT1,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								ClassicDiskUUIDs:  map[string]struct{}{vcSimDiskUUID: {}},
+								NextBackupVersion: func() string { return vT1 },
 							}
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
 
@@ -1062,10 +1292,10 @@ func backupTests() {
 
 						It("Should skip backing up classic disk data", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:            vmCtx,
-								VcVM:             vcVM,
-								ClassicDiskUUIDs: map[string]struct{}{vcSimDiskUUID: {}},
-								BackupVersion:    vT2,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								ClassicDiskUUIDs:  map[string]struct{}{vcSimDiskUUID: {}},
+								NextBackupVersion: func() string { return vT2 },
 							}
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(Succeed())
 
@@ -1078,10 +1308,10 @@ func backupTests() {
 					When("VM already has classic disk data backup in ExtraConfig", func() {
 						JustBeforeEach(func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:            vmCtx,
-								VcVM:             vcVM,
-								ClassicDiskUUIDs: map[string]struct{}{vcSimDiskUUID: {}},
-								BackupVersion:    vT1,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								ClassicDiskUUIDs:  map[string]struct{}{vcSimDiskUUID: {}},
+								NextBackupVersion: func() string { return vT1 },
 							}
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
 
@@ -1091,10 +1321,10 @@ func backupTests() {
 
 						It("Should clear classic disk data backup if no classic disks in ExtraConfig", func() {
 							backupOpts := virtualmachine.BackupVirtualMachineOptions{
-								VMCtx:            vmCtx,
-								VcVM:             vcVM,
-								ClassicDiskUUIDs: nil,
-								BackupVersion:    vT2,
+								VMCtx:             vmCtx,
+								VcVM:              vcVM,
+								ClassicDiskUUIDs:  nil,
+								NextBackupVersion: func() string { return vT2 },
 							}
 							Expect(virtualmachine.BackupVirtualMachine(backupOpts)).To(MatchError(virtualmachine.ErrBackingUp))
 
@@ -1110,6 +1340,23 @@ func backupTests() {
 		Entry("Brownfield Backup", false),
 		Entry("With Incremental Restore", true),
 	)
+}
+
+// getRawExtraConfigValue returns the raw, undecoded value stored in the VM's
+// ExtraConfig for the given key, or an empty string if the key is absent. It
+// is used to verify a key was left untouched by a backup.
+func getRawExtraConfigValue(
+	ctx *builder.TestContextForVCSim,
+	vcVM *object.VirtualMachine,
+	key string) string {
+
+	moID := vcVM.Reference().Value
+	objVM := ctx.GetVMFromMoID(moID)
+	Expect(objVM).NotTo(BeNil())
+	var moVM mo.VirtualMachine
+	Expect(objVM.Properties(ctx, objVM.Reference(), []string{"config.extraConfig"}, &moVM)).To(Succeed())
+
+	return pkgutil.OptionValues(moVM.Config.ExtraConfig).StringMap()[key]
 }
 
 func verifyBackupDataInExtraConfig(

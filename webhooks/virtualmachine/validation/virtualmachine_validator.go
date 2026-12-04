@@ -1751,27 +1751,52 @@ func (h *hardwareChange) Changed() bool {
 	return h.changed
 }
 
-// storageClassEncryption memoizes whether a StorageClass is encrypted for the
-// duration of one admission request. Many volumes typically share a handful of
-// StorageClasses, and each uncached check costs a StorageClass and a
-// StoragePolicy read. Failed lookups are not memoized so that every volume
-// still observes and logs its own error.
-type storageClassEncryption map[string]bool
+// storagePolicyKey identifies where a PVC's storage policy comes from. Whether
+// the name is of a VolumeAttributesClass or a StorageClass is part of the key
+// because the two may share a name.
+type storagePolicyKey struct {
+	vac  bool
+	name string
+}
 
-// isEncrypted returns true if the named StorageClass is encrypted.
-func (s storageClassEncryption) isEncrypted(
+// storagePolicyEncryption memoizes whether the storage policy of a PVC is
+// encrypted for the duration of one admission request. Many volumes typically
+// share a handful of StorageClasses or VolumeAttributesClasses, and each
+// uncached check costs up to a StorageClass or VolumeAttributesClass read and a
+// StoragePolicy read. Results are keyed by the class the policy comes from,
+// which is the PVC's VolumeAttributesClass when it is under one and otherwise
+// its StorageClass. Failed lookups are not memoized so that every volume still
+// observes and logs its own error.
+type storagePolicyEncryption map[storagePolicyKey]bool
+
+// isEncrypted returns true if the storage policy that applies to the PVC is
+// encrypted.
+func (s storagePolicyEncryption) isEncrypted(
 	ctx context.Context,
 	k8sClient ctrlclient.Client,
-	name string) (bool, error) {
+	pvc *corev1.PersistentVolumeClaim) (bool, error) {
 
-	if encrypted, ok := s[name]; ok {
+	var key storagePolicyKey
+	if kubeutil.IsPVCUnderVAC(ctx, pvc) {
+		key = storagePolicyKey{
+			vac:  true,
+			name: *pvc.Spec.VolumeAttributesClassName,
+		}
+	} else if pvc.Spec.StorageClassName != nil {
+		key = storagePolicyKey{
+			name: *pvc.Spec.StorageClassName,
+		}
+	}
+
+	if encrypted, ok := s[key]; ok {
 		return encrypted, nil
 	}
-	encrypted, _, err := kubeutil.IsEncryptedStorageClass(ctx, k8sClient, name)
+	encrypted, _, err := kubeutil.IsEncryptedStoragePolicyForPVC(
+		ctx, k8sClient, pvc)
 	if err != nil {
 		return false, err
 	}
-	s[name] = encrypted
+	s[key] = encrypted
 	return encrypted, nil
 }
 
@@ -1801,7 +1826,7 @@ func (v validator) validateVolumes(
 		oldVolumesMap     = map[string]*vmopv1.VirtualMachineVolume{}
 		newVolumesMap     = map[string]*vmopv1.VirtualMachineVolume{}
 		hwChange          = hardwareChange{oldVM: oldVM, vm: vm}
-		scEncryption      = storageClassEncryption{}
+		policyEncryption  = storagePolicyEncryption{}
 	)
 
 	for i := range vm.Spec.Volumes {
@@ -1877,7 +1902,7 @@ func (v validator) validateVolumes(
 				oldVolumesMap[vol.Name],
 				&vm.Spec.Volumes[i],
 				&hwChange,
-				scEncryption,
+				policyEncryption,
 				volPath)...)
 
 	}
@@ -1985,7 +2010,7 @@ func (v validator) validateVolume(
 	oldVol *vmopv1.VirtualMachineVolume,
 	vol *vmopv1.VirtualMachineVolume,
 	hwChange *hardwareChange,
-	scEncryption storageClassEncryption,
+	policyEncryption storagePolicyEncryption,
 	volPath *field.Path) field.ErrorList {
 
 	var allErrs field.ErrorList
@@ -2028,7 +2053,7 @@ func (v validator) validateVolume(
 				ctx,
 				vm,
 				vol,
-				scEncryption,
+				policyEncryption,
 				volPath,
 			)...,
 		)
@@ -2098,7 +2123,7 @@ func (v validator) validateSharedVolumesOrControllers(
 	ctx *pkgctx.WebhookRequestContext,
 	vm *vmopv1.VirtualMachine,
 	vol *vmopv1.VirtualMachineVolume,
-	scEncryption storageClassEncryption,
+	policyEncryption storagePolicyEncryption,
 	volPath *field.Path) field.ErrorList {
 
 	var (
@@ -2162,20 +2187,21 @@ func (v validator) validateSharedVolumesOrControllers(
 		}
 
 		pvcShared = slices.Contains(obj.Spec.AccessModes, corev1.ReadWriteMany)
-		pvcStorageClassName := obj.Spec.StorageClassName
-		if pvcStorageClassName != nil && needPVCEncrypted {
+		if needPVCEncrypted {
 			var err error
-			pvcEncrypted, err = scEncryption.isEncrypted(
+			pvcEncrypted, err = policyEncryption.isEncrypted(
 				ctx,
 				v.client,
-				*pvcStorageClassName)
+				obj)
 			if err != nil {
 				ctx.Logger.Error(err,
 					"failed to check PVC encryption. Assuming PVC is not encrypted.",
 					"volume", vol.Name,
 					"claimName", pvc.ClaimName,
 					"namespace", ctx.Namespace,
-					"storageClassName", *pvcStorageClassName,
+					"storageClassName", ptr.Deref(obj.Spec.StorageClassName),
+					"volumeAttributesClassName",
+					ptr.Deref(obj.Spec.VolumeAttributesClassName),
 				)
 			}
 		}

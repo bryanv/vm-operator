@@ -19,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2eframework "k8s.io/kubernetes/test/e2e/framework"
 
-	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/testbed"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/redact"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/vmservice/consts"
 )
@@ -53,22 +52,14 @@ type sshCommandRunnerImpl struct {
 	gatewayClient *ssh.Client
 }
 
+// Gateway describes an SSH jump box: the host, user, port, and authentication
+// methods used to dial it. Pass one to NewSSHCommandRunnerWithinGateway to
+// tunnel a runner to a target host through the gateway.
 type Gateway struct {
 	Hostname    string
 	Username    string
 	Port        int
 	AuthMethods []ssh.AuthMethod
-}
-
-// NewSSHCommandRunnerFromHTTPProxy returns a helper configured based on the
-// HTTP_PROXY set in the env.
-func NewSSHCommandRunnerFromHTTPProxy() (SSHCommandRunner, error) {
-	gateway, err := GetGateway()
-	if err != nil {
-		return nil, err
-	}
-
-	return NewSSHCommandRunner(gateway.Hostname, gateway.Port, gateway.Username, gateway.AuthMethods)
 }
 
 // newClientConfig returns the client config for the user and auth methods.
@@ -191,11 +182,13 @@ func NewSSHCommandRunnerWithinGateway(hostname string, port int, user string, au
 
 func (s *sshCommandRunnerImpl) RunCommand(cmd string) ([]byte, error) {
 	if s.client == nil {
-		return nil, fmt.Errorf("s.client is nil")
+		return nil, errors.New("s.client is nil")
 	}
 
 	// Ignore python warnings if the env var is not specified in the command.
 	// This avoids parsing errors when the command output contains warnings.
+	// Note: commands run via sh -c, so this env assignment prefixes only the
+	// first element of a pipeline.
 	if !strings.Contains(cmd, "PYTHONWARNINGS") {
 		cmd = fmt.Sprintf("PYTHONWARNINGS=ignore %s", cmd)
 	}
@@ -258,19 +251,4 @@ func GetGatewayHost() (string, error) {
 	}
 
 	return parsedURL.Hostname(), nil
-}
-
-// GetGateway returns the SSH gateway VM identity. See GetGatewayHost.
-func GetGateway() (*Gateway, error) {
-	host, err := GetGatewayHost()
-	if err != nil {
-		return nil, err
-	}
-
-	return &Gateway{
-		Hostname:    host,
-		Username:    testbed.GatewayUsername,
-		Port:        consts.SshPort,
-		AuthMethods: []ssh.AuthMethod{ssh.Password(testbed.GatewayPassword)},
-	}, nil
 }

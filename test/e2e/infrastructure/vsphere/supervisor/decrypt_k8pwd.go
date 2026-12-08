@@ -124,7 +124,7 @@ func parseSupervisorPasswordsText(out []byte) supervisorPasswords {
 
 // connectionDetails returns the SSH connection details of the legacy KubeInstance Supervisor whose IP matches
 // managementIP.
-func (s supervisorPasswords) connectionDetails(managementIP string) (ControlPlaneVMConnectionDetails, error) {
+func (s supervisorPasswords) connectionDetails(managementIP string) (controlPlaneVMConnectionDetails, error) {
 	reportedIPs := make([]string, 0, len(s.KubeInstSupervisors))
 	for _, record := range s.KubeInstSupervisors {
 		reportedIPs = append(reportedIPs, record.IP)
@@ -133,13 +133,13 @@ func (s supervisorPasswords) connectionDetails(managementIP string) (ControlPlan
 				continue
 			}
 			if record.Password == "" {
-				return ControlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported no password for Supervisor %s", decryptK8PwdScript, managementIP)
+				return controlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported no password for Supervisor %s", decryptK8PwdScript, managementIP)
 			}
 			username := record.Username
 			if username == "" {
 				username = APIServerSSHUser
 			}
-			return ControlPlaneVMConnectionDetails{
+			return controlPlaneVMConnectionDetails{
 				ManagementAPIServerIP: managementIP,
 				Username:              username,
 				Password:              record.Password,
@@ -148,9 +148,9 @@ func (s supervisorPasswords) connectionDetails(managementIP string) (ControlPlan
 	}
 
 	if len(s.KubeInstSupervisors) == 0 && len(s.SelfManagedSupervisors) > 0 {
-		return ControlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported only self-managed Supervisors (%d), which are not supported yet",
+		return controlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported only self-managed Supervisors (%d), which are not supported yet",
 			decryptK8PwdScript, len(s.SelfManagedSupervisors))
 	}
-	return ControlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported no Supervisor with IP %s (legacy Supervisor IPs: %v, self-managed Supervisors: %d)",
+	return controlPlaneVMConnectionDetails{}, fmt.Errorf("%s reported no Supervisor with IP %s (legacy Supervisor IPs: %v, self-managed Supervisors: %d)",
 		decryptK8PwdScript, managementIP, reportedIPs, len(s.SelfManagedSupervisors))
 }

@@ -80,7 +80,7 @@ var _ = Describe("decryptK8Pwd.py output", func() {
 			record.Username = "admin"
 			details, err := supervisorPasswords{KubeInstSupervisors: []supervisorPasswordRecord{record}}.connectionDetails(fakeIP)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(details).To(Equal(ControlPlaneVMConnectionDetails{
+			Expect(details).To(Equal(controlPlaneVMConnectionDetails{
 				ManagementAPIServerIP: fakeIP, Username: "admin", Password: fakePassword,
 			}))
 		})

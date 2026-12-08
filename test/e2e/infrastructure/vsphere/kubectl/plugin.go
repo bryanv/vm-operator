@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/vmware-tanzu/vm-operator/test/e2e/redact"
 )
 
 const (
@@ -38,6 +40,9 @@ type KubectlPlugin struct {
 	tanzuKubernetesClusterNamespace string
 }
 
+// NewKubectlPlugin returns a KubectlPlugin that reads and writes the given
+// kubeconfig file. Chain the With* methods to configure login before calling
+// Login.
 func NewKubectlPlugin(kubeconfigPath string) *KubectlPlugin {
 	return &KubectlPlugin{kubeconfigPath: kubeconfigPath}
 }
@@ -136,7 +141,7 @@ func (k *KubectlPlugin) Login() error {
 	cmd.Stderr = &out
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to login: %w, output: %s", err, out.String())
+		return fmt.Errorf("failed to login: %w, output: %s", err, redact.RedactSensitiveOutput(out.String()))
 	}
 
 	return nil
@@ -147,28 +152,15 @@ func (k *KubectlPlugin) Login() error {
 func checkPluginExistsInPath() (string, string, error) {
 	kubectlPath, err := exec.LookPath(kubectlCommand)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to find '%s' in PATH: %+w", kubectlCommand, err)
+		return "", "", fmt.Errorf("failed to find '%s' in PATH: %w", kubectlCommand, err)
 	}
 
 	pluginPath, err := exec.LookPath(pluginCommand)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to find '%s' in PATH: %+w", pluginCommand, err)
+		return "", "", fmt.Errorf("failed to find '%s' in PATH: %w", pluginCommand, err)
 	}
 
 	return kubectlPath, pluginPath, nil
-}
-
-// Logout removes the WCP enabled clusters and associated credentials from the plugin's kubeconfig file.
-func (k *KubectlPlugin) Logout() error {
-	_, pluginPath, err := checkPluginExistsInPath()
-	if err != nil {
-		return fmt.Errorf("failed to find kubectl or kubectl-vsphere in PATH: %+w", err)
-	}
-
-	args := []string{"logout"}
-	cmd := exec.CommandContext(context.Background(), pluginPath, args...)
-
-	return cmd.Run()
 }
 
 // KubeconfigPath returns the path to the kubeconfig file that the plugin is configured with.

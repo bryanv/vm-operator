@@ -5,13 +5,11 @@
 package dcli
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/vmware/govmomi/vim25/types"
 	"golang.org/x/crypto/ssh"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2eframework "k8s.io/kubernetes/test/e2e/framework"
@@ -37,9 +35,6 @@ type DCLICommandRunner interface {
 	// RunDCLICommand runs the DCLI command, retrying transient failures, and
 	// returns its combined STDOUT and STDERR.
 	RunDCLICommand(string) ([]byte, error)
-	// RunCommandAndUnmarshalJSONResult runs the DCLI command and decodes its
-	// JSON output into the given destination.
-	RunCommandAndUnmarshalJSONResult(string, any) error
 	// Close closes the underlying SSH connection.
 	Close() error
 }
@@ -73,15 +68,6 @@ func NewDCLICommandRunner(vCenterHostname string, vCenterPort int, adminUsername
 // Close closes the underlying SSH connection.
 func (d *dcliCommandRunnerImpl) Close() error {
 	return d.sshHelper.Close()
-}
-
-func (d *dcliCommandRunnerImpl) RunCommandAndUnmarshalJSONResult(cmd string, unmarshalDestination any) error {
-	output, err := d.RunDCLICommand(cmd)
-	if err != nil {
-		return err
-	}
-
-	return types.NewJSONDecoder(bytes.NewReader(output)).Decode(unmarshalDestination)
 }
 
 // RunDCLICommand runs the command. The SSH runner already logs the (redacted)

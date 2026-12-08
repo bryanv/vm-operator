@@ -27,10 +27,6 @@ const (
 	APIServerSSHUser = "root"
 )
 
-var (
-	managementAPIServerIP = os.Getenv("MANAGEMENT_API_SERVER_IP")
-)
-
 // GetAPIServerCommandRunner returns SSH command runner configured with the SV cluster API server as the SSH user
 // reported by vCenter.
 func GetAPIServerCommandRunner(ctx context.Context, path string) (e2essh.SSHCommandRunner, error) {
@@ -46,7 +42,7 @@ func GetAPIServerCommandRunner(ctx context.Context, path string) (e2essh.SSHComm
 		return nil, errors.New("unable to get supervisor cluster API server hostname")
 	}
 
-	apiServerCredentials, err := GetControlPlaneVMConnectionDetails(ctx, path, apiServerIP)
+	apiServerCredentials, err := getControlPlaneVMConnectionDetails(ctx, path, apiServerIP)
 	if err != nil {
 		return nil, err
 	}
@@ -59,9 +55,9 @@ func GetAPIServerCommandRunner(ctx context.Context, path string) (e2essh.SSHComm
 	return apiServerSSHCommandRunner, nil
 }
 
-// ControlPlaneVMConnectionDetails contains connection details to SSH into a control plane VM in the Supervisor Cluster.
+// controlPlaneVMConnectionDetails contains connection details to SSH into a control plane VM in the Supervisor Cluster.
 // Within the control plane VM, SSO roles can be disregarded to test more granular functionality.
-type ControlPlaneVMConnectionDetails struct {
+type controlPlaneVMConnectionDetails struct {
 
 	// ManagementAPIServerIP is the floating IP used internally in a Supervisor Cluster, used by wcpsvc to connect to
 	// the kube-apiserver. It can also be used to connect for elevated kubectl privileges, or general SSH access to the
@@ -75,8 +71,8 @@ type ControlPlaneVMConnectionDetails struct {
 	Password string
 }
 
-// GetControlPlaneVMConnectionDetails fetches the internal server IP and SSH credentials.
-func GetControlPlaneVMConnectionDetails(ctx context.Context, path string, apiServerIP string) (ControlPlaneVMConnectionDetails, error) {
+// getControlPlaneVMConnectionDetails fetches the internal server IP and SSH credentials.
+func getControlPlaneVMConnectionDetails(ctx context.Context, path string, apiServerIP string) (controlPlaneVMConnectionDetails, error) {
 	vCenterHostname := vcenter.GetVCPNIDFromKubeconfig(ctx, path)
 	e2eframework.Logf("VC: %s", vCenterHostname)
 
@@ -86,14 +82,20 @@ func GetControlPlaneVMConnectionDetails(ctx context.Context, path string, apiSer
 
 	clusters, err := dcliClient.ListClusters()
 	if err != nil {
-		return ControlPlaneVMConnectionDetails{}, fmt.Errorf("error listing clusters: %w", err)
+		return controlPlaneVMConnectionDetails{}, fmt.Errorf("error listing clusters: %w", err)
 	}
+
+	// MANAGEMENT_API_SERVER_IP pins the floating IP and is read at call time,
+	// so it is never cached across calls or shared between clusters. When it
+	// is unset, discover the floating IP by correlating the kubeconfig server
+	// IP with the cluster endpoints reported by vCenter.
+	managementAPIServerIP := os.Getenv("MANAGEMENT_API_SERVER_IP")
 
 	if managementAPIServerIP == "" {
 		for _, cluster := range clusters {
 			clusterInfo, err := dcliClient.GetCluster(cluster.MoID)
 			if err != nil {
-				return ControlPlaneVMConnectionDetails{}, fmt.Errorf("error fetching cluster: %w", err)
+				return controlPlaneVMConnectionDetails{}, fmt.Errorf("error fetching cluster: %w", err)
 			}
 
 			// In most cases, the kubeconfig server IP would be the virtual IP (`clusterInfo.APIServerClusterEndpoint`).
@@ -109,45 +111,19 @@ func GetControlPlaneVMConnectionDetails(ctx context.Context, path string, apiSer
 
 	if managementAPIServerIP == "" {
 		e2eframework.Logf("No cluster matching cluster endpoint %s at VC %s", apiServerIP, vCenterHostname)
-		return ControlPlaneVMConnectionDetails{}, fmt.Errorf("no cluster matching cluster endpoint %s", apiServerIP)
+		return controlPlaneVMConnectionDetails{}, fmt.Errorf("no cluster matching cluster endpoint %s", apiServerIP)
 	}
 
 	vcSSHCommandRunner, err := e2essh.NewSSHCommandRunner(vCenterHostname, vcenter.VCSSHPort, testbed.RootUsername, []ssh.AuthMethod{ssh.Password(testbed.RootPassword)})
 	if err != nil {
-		return ControlPlaneVMConnectionDetails{}, fmt.Errorf("error getting ssh runner: %w", err)
+		return controlPlaneVMConnectionDetails{}, fmt.Errorf("error getting ssh runner: %w", err)
 	}
 	defer func() { _ = vcSSHCommandRunner.Close() }()
 
 	supervisors, err := getSupervisorPasswords(vcSSHCommandRunner)
 	if err != nil {
-		return ControlPlaneVMConnectionDetails{}, err
+		return controlPlaneVMConnectionDetails{}, err
 	}
 
 	return supervisors.connectionDetails(managementAPIServerIP)
-}
-
-func GetSvAPIServerAsGateway(ctx context.Context, kubeconfigPath string) (*e2essh.Gateway, error) {
-	apiServerURL := kubectl.GetKubectlClusterForCurrentContext(ctx, kubeconfigPath)
-
-	parsedAPIServerURL, err := url.Parse(apiServerURL)
-	if err != nil {
-		return nil, err
-	}
-
-	apiServerIP := parsedAPIServerURL.Hostname()
-	if apiServerIP == "" {
-		return nil, errors.New("unable to get supervisor cluster API server hostname")
-	}
-
-	apiServerCredentials, err := GetControlPlaneVMConnectionDetails(ctx, kubeconfigPath, apiServerIP)
-	if err != nil {
-		return nil, err
-	}
-
-	return &e2essh.Gateway{
-		Hostname:    apiServerCredentials.ManagementAPIServerIP,
-		Username:    apiServerCredentials.Username,
-		Port:        22,
-		AuthMethods: []ssh.AuthMethod{ssh.Password(apiServerCredentials.Password)},
-	}, nil
 }

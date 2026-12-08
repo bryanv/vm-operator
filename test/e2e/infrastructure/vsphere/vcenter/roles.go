@@ -7,10 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"slices"
 
+	"github.com/onsi/ginkgo/v2"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/ssoadmin"
 	"github.com/vmware/govmomi/sts"
@@ -19,7 +19,6 @@ import (
 	"github.com/vmware/govmomi/vim25/types"
 
 	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/testbed"
-	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/vcenter/invsvc"
 )
 
 // roles contains helpers to manage roles with privilege on a vCenter instance.
@@ -66,14 +65,12 @@ func CreateRole(ctx context.Context, vimClient *vim25.Client, roleName string, p
 	return roleID, nil
 }
 
-// UpdateRole updated the specified role with specified privileges in VC.
+// UpdateRole updates the specified role with the specified privileges in VC.
 func UpdateRole(ctx context.Context, vimClient *vim25.Client, roleID int32, roleName string, privilegeIDs []string) error {
 	authzManager := object.NewAuthorizationManager(vimClient)
 
-	err := authzManager.UpdateRole(ctx, roleID, roleName, privilegeIDs)
-	if err != nil {
-		log.Printf("Failed to update the role, newer privileges might not be present: %v", err)
-		return err
+	if err := authzManager.UpdateRole(ctx, roleID, roleName, privilegeIDs); err != nil {
+		return fmt.Errorf("failed to update role %q (id %d) on vCenter: %w", roleName, roleID, err)
 	}
 
 	return nil
@@ -207,11 +204,14 @@ func RemoveRole(ctx context.Context, vimClient *vim25.Client, roleID int32, fail
 	return nil
 }
 
+// AddToGroup adds the SSO user with the given name to the SSO group with the
+// given name, using the vCenter's SSO administration service. It fails if the
+// user cannot be found or does not exist.
 func AddToGroup(ctx context.Context, vimClient *vim25.Client, userName, groupName string) error {
 	return withSSO(ctx, vimClient, func(c *ssoadmin.Client) error {
 		user, err := c.FindUser(ctx, userName)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to look up SSO user %q: %w", userName, err)
 		}
 
 		if user == nil {
@@ -219,22 +219,25 @@ func AddToGroup(ctx context.Context, vimClient *vim25.Client, userName, groupNam
 		}
 
 		if err = c.AddUsersToGroup(ctx, groupName, user.Id); err != nil {
-			return err
+			return fmt.Errorf("failed to add SSO user %q to group %q: %w", userName, groupName, err)
 		}
 
 		return nil
 	})
 }
 
+// withSSO logs in to the vCenter SSO administration service with the testbed
+// administrator credentials, runs f against the authenticated client, and logs
+// out again.
 func withSSO(ctx context.Context, vc *vim25.Client, f func(*ssoadmin.Client) error) error {
 	c, err := ssoadmin.NewClient(ctx, vc)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create SSO admin client for vCenter %q: %w", vc.URL().Host, err)
 	}
 
 	token, err := sts.NewClient(ctx, vc)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create STS client for vCenter %q: %w", vc.URL().Host, err)
 	}
 
 	req := sts.TokenRequest{
@@ -245,55 +248,19 @@ func withSSO(ctx context.Context, vc *vim25.Client, f func(*ssoadmin.Client) err
 
 	header.Security, err = token.Issue(ctx, req)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to issue SSO token for user %q: %w", testbed.AdminUsername, err)
 	}
 
 	if err = c.Login(c.WithHeader(ctx, header)); err != nil {
-		return err
+		return fmt.Errorf("failed to log in to the SSO admin service on vCenter %q: %w", vc.URL().Host, err)
 	}
 
 	defer func() {
 		err := c.Logout(ctx)
 		if err != nil {
-			log.Printf("user logout error: %v", err)
+			ginkgo.GinkgoWriter.Printf("SSO admin logout error: %v\n", err)
 		}
 	}()
 
 	return f(c)
-}
-
-func withInvSvc(ctx context.Context, vc *vim25.Client, f func(*invsvc.Client) error) error {
-	c := invsvc.NewClient(ctx, vc)
-
-	user := url.UserPassword(testbed.AdminUsername, testbed.AdminPassword)
-
-	err := c.Login(ctx, user)
-	if err != nil {
-		return err
-	}
-
-	defer func() {
-		err := c.Logout(ctx)
-		if err != nil {
-			log.Printf("user logout error: %v", err)
-		}
-	}()
-
-	return f(c)
-}
-
-func SetGlobalPermission(ctx context.Context, vimClient *vim25.Client, roleID int32, user string) error {
-	return withInvSvc(ctx, vimClient, func(c *invsvc.Client) error {
-		return c.AddGlobalAccessControlList(ctx, invsvc.AccessControl{
-			Principal: invsvc.Principal{Name: user},
-			Roles:     []int64{int64(roleID)},
-			Propagate: true,
-		})
-	})
-}
-
-func RemoveGlobalPermission(ctx context.Context, vimClient *vim25.Client, user string) error {
-	return withInvSvc(ctx, vimClient, func(c *invsvc.Client) error {
-		return c.RemoveGlobalAccess(ctx, invsvc.Principal{Name: user})
-	})
 }

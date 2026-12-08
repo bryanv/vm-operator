@@ -20,6 +20,5 @@ type WCPClusterDetails struct {
 	APIServerManagementEndpoint string                      `json:"api_server_management_endpoint"`
 	DefaultContentLibraryID     string                      `json:"default_kubernetes_service_content_library"`
 	ContentLibraries            []ClusterContentLibrarySpec `json:"content_libraries"`
-	ClusterProxyConfig          ClusterProxyConfig          `json:"cluster_proxy_config"`
 	NetworkProvider             string                      `json:"network_provider"`
 }

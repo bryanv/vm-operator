@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -77,25 +78,23 @@ type NamespaceDeleteInput struct {
 	Namespace *corev1.Namespace
 }
 
-// NamespaceNetworkCreateInput contains input parameters for creating a vSphere network for WCP.
-type NamespaceNetworkCreateInput struct {
-	Cluster      string
-	NetworkName  string
-	PortGroupKey string // e.g., dvportgroup-90
-	Gateway      string // can be empty
-	SubnetMask   string
-	SupervisorID string // i.e., cluster MoID (same as Cluster)
-	WCPClient    WorkloadManagementAPI
-}
-
+// WaitForNamespaceReady blocks until the namespace reports a RUNNING config status,
+// logging each poll failure so a timeout can be diagnosed.
 func WaitForNamespaceReady(wcpClient WorkloadManagementAPI, namespaceForTest string) {
 	Eventually(func() bool {
 		details, err := wcpClient.GetNamespace(namespaceForTest)
 		if err != nil {
+			ginkgo.GinkgoWriter.Printf("Namespace %s not ready yet: failed to get namespace: %v\n", namespaceForTest, err)
 			return false
 		}
+
 		// TODO Make this an enum.
-		return details.ConfigStatus == "RUNNING"
+		if details.ConfigStatus != "RUNNING" {
+			ginkgo.GinkgoWriter.Printf("Namespace %s not ready yet: config status is %q\n", namespaceForTest, details.ConfigStatus)
+			return false
+		}
+
+		return true
 	}, 300*time.Second, 5*time.Second).Should(BeTrue(), "Namespace %s did not become READY in time", namespaceForTest)
 }
 
@@ -137,7 +136,7 @@ func CreateNamespace(ctx context.Context, input NamespaceCreateInput) *corev1.Na
 	Expect(err).NotTo(HaveOccurred())
 	WaitForNamespaceReady(wcpClient, namespaceForTest)
 
-	ns, err := GetCorev1Namespace(ctx, input.Client, namespaceForTest)
+	ns, err := getCorev1Namespace(ctx, input.Client, namespaceForTest)
 	Expect(err).NotTo(HaveOccurred())
 
 	return ns
@@ -157,17 +156,23 @@ func DeleteNamespace(input NamespaceDeleteInput) {
 func WaitForNamespaceDeleted(wcpClient WorkloadManagementAPI, namespaceForTest string) {
 	Eventually(func() bool {
 		_, err := wcpClient.GetNamespace(namespaceForTest)
+		if err == nil {
+			ginkgo.GinkgoWriter.Printf("Namespace %s still present while waiting for deletion\n", namespaceForTest)
+			return false
+		}
 
 		var dcliErr DcliError
-		if err != nil && errors.As(err, &dcliErr) {
-			return strings.Contains(dcliErr.Response(), "com.vmware.vapi.std.errors.NotFound")
+		if errors.As(err, &dcliErr) && strings.Contains(dcliErr.Response(), "com.vmware.vapi.std.errors.NotFound") {
+			return true
 		}
+
+		ginkgo.GinkgoWriter.Printf("Namespace %s not deleted yet: failed to get namespace: %v\n", namespaceForTest, err)
 
 		return false
 	}, 6*time.Minute, 30*time.Second).Should(BeTrue(), "Namespace %s did not get DELETED in time", namespaceForTest)
 }
 
-func GetCorev1Namespace(ctx context.Context, client ctrlclient.Client, name string) (*corev1.Namespace, error) {
+func getCorev1Namespace(ctx context.Context, client ctrlclient.Client, name string) (*corev1.Namespace, error) {
 	ns := &corev1.Namespace{}
 
 	key := types.NamespacedName{

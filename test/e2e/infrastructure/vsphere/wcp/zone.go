@@ -1,3 +1,7 @@
+// © Broadcom. All Rights Reserved.
+// The term "Broadcom" refers to Broadcom Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: Apache-2.0
+
 package wcp
 
 import (
@@ -12,30 +16,37 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// BindZonesForNamespaceInput contains the input parameters needed to bind, or
+// unbind, Zones for a WCP namespace.
 type BindZonesForNamespaceInput struct {
 	Namespace       string
 	Zones           []string
 	Kubeconfig      string
-	ArtifactFolder  string
 	SvClusterClient ctrlclient.Client
 	WCPClient       WorkloadManagementAPI
 }
 
+// ZonesGetInput contains the input parameters needed to read the Zones bound
+// with a supervisor.
 type ZonesGetInput struct {
 	SupervisorID string
 	WCPClient    WorkloadManagementAPI
 }
 
+// ZonesBindingInput contains the input parameters needed to create or delete
+// Zone bindings for a supervisor.
 type ZonesBindingInput struct {
 	SupervisorID string
 	Zones        []string
 	WCPClient    WorkloadManagementAPI
 }
 
+// ZoneList is the list of Zones bound with a supervisor.
 type ZoneList struct {
 	Zones []ZoneDetails `json:"zones"`
 }
 
+// ZoneDetails describes a single Zone bound with a supervisor.
 type ZoneDetails struct {
 	Zone       string        `json:"zone"`
 	Type       string        `json:"type"`
@@ -44,25 +55,31 @@ type ZoneDetails struct {
 	Messages   []ZoneMessage `json:"messages"`
 }
 
+// ZoneMessage is a status message reported for a bound Zone.
 type ZoneMessage struct {
 	Type   string `json:"type"`
 	Status string `json:"status"`
 }
 
+// VSphereZoneList is the list of Zones configured in vCenter.
 type VSphereZoneList struct {
 	VSphereZones []VSphereZoneItem `json:"items"`
 }
 
+// VSphereZoneItem is a single Zone configured in vCenter.
 type VSphereZoneItem struct {
 	Zone string          `json:"zone"`
 	Info VSphereZoneInfo `json:"info"`
 }
 
+// VSphereZoneInfo holds the descriptive information of a vCenter Zone.
 type VSphereZoneInfo struct {
 	Description string `json:"description"`
 }
 
-func WaitUpdateNamespaceWithZonesReady(svClusterClient ctrlclient.Client, testNamespace string, zones []string) {
+// waitUpdateNamespaceWithZonesReady blocks until the namespace is bound with all
+// of the expected zones.
+func waitUpdateNamespaceWithZonesReady(svClusterClient ctrlclient.Client, testNamespace string, zones []string) {
 	Eventually(func() bool {
 		retZoneList, err := ListZonesByNamespace(context.Background(), svClusterClient, testNamespace)
 		if err != nil {
@@ -73,7 +90,9 @@ func WaitUpdateNamespaceWithZonesReady(svClusterClient ctrlclient.Client, testNa
 	}, 180*time.Second, 10*time.Second).Should(BeTrue(), "Namespace %s did not become READY with zones %v in time", testNamespace, zones)
 }
 
-func WaitForZoneRemovalFromNamespace(svClusterClient ctrlclient.Client, testNamespace string, zone string) {
+// waitForZoneRemovalFromNamespace blocks until the zone is no longer bound with
+// the namespace.
+func waitForZoneRemovalFromNamespace(svClusterClient ctrlclient.Client, testNamespace string, zone string) {
 	Eventually(func() bool {
 		retZoneList, err := ListZonesByNamespace(context.Background(), svClusterClient, testNamespace)
 		if err != nil {
@@ -92,7 +111,9 @@ func WaitForZoneRemovalFromNamespace(svClusterClient ctrlclient.Client, testName
 	}, 1800*time.Second, 20*time.Second).Should(BeTrue(), "Zone %s was not removed from namespace %s within the timeout", zone, testNamespace)
 }
 
-func WaitUpdateZoneBindingsSupervisorReady(wcpClient WorkloadManagementAPI, supervisorID string, expectedZones int) {
+// waitUpdateZoneBindingsSupervisorReady blocks until the supervisor is bound
+// with the expected number of zones and reports a RUNNING config status.
+func waitUpdateZoneBindingsSupervisorReady(wcpClient WorkloadManagementAPI, supervisorID string, expectedZones int) {
 	Eventually(func() bool {
 		details, err := wcpClient.GetZonesBoundWithSupervisor(supervisorID)
 		if err != nil {
@@ -139,7 +160,7 @@ func UpdateNamespaceWithZones(ctx context.Context, input BindZonesForNamespaceIn
 
 	err := wcpClient.UpdateNamespaceWithZones(testNamespace, zoneSpecs)
 	Expect(err).NotTo(HaveOccurred())
-	WaitUpdateNamespaceWithZonesReady(input.SvClusterClient, testNamespace, input.Zones)
+	waitUpdateNamespaceWithZonesReady(input.SvClusterClient, testNamespace, input.Zones)
 
 	retZoneList, err := ListZonesByNamespace(ctx, input.SvClusterClient, input.Namespace)
 	Expect(err).NotTo(HaveOccurred())
@@ -156,7 +177,7 @@ func DeleteZonesFromNamespace(ctx context.Context, input BindZonesForNamespaceIn
 	for _, zone := range input.Zones {
 		err := wcpClient.DeleteZoneFromNamespace(testNamespace, zone)
 		Expect(err).NotTo(HaveOccurred())
-		WaitForZoneRemovalFromNamespace(input.SvClusterClient, testNamespace, zone)
+		waitForZoneRemovalFromNamespace(input.SvClusterClient, testNamespace, zone)
 	}
 
 	return nil
@@ -196,7 +217,7 @@ func CreateZoneBindingsWithSupervisor(input ZonesBindingInput) error {
 		return err
 	}
 
-	WaitUpdateZoneBindingsSupervisorReady(wcpClient, supervisorID, len(currentZones.Zones)+len(zones))
+	waitUpdateZoneBindingsSupervisorReady(wcpClient, supervisorID, len(currentZones.Zones)+len(zones))
 
 	return nil
 }
@@ -219,7 +240,7 @@ func DeleteZoneBindingsWithSupervisor(input ZonesBindingInput) error {
 			return fmt.Errorf("failed to delete zone binding for %s: %w", zones[i], err)
 		}
 
-		WaitUpdateZoneBindingsSupervisorReady(wcpClient, supervisorID, len(currentZones.Zones)-i-1)
+		waitUpdateZoneBindingsSupervisorReady(wcpClient, supervisorID, len(currentZones.Zones)-i-1)
 		// Sleep for 30 min to wait for the Zone binding is fully deleted even after it is removed from zone binding list.
 		// TODO: This is a temporary workaround for wcp issue https://bugzilla-vcf.lvn.broadcom.net/show_bug.cgi?id=3493084.
 		// Remove it when issue is fixed.
@@ -229,6 +250,7 @@ func DeleteZoneBindingsWithSupervisor(input ZonesBindingInput) error {
 	return nil
 }
 
+// ListVSphereZones lists all Zones configured in vCenter.
 func ListVSphereZones(wcpClient WorkloadManagementAPI) (VSphereZoneList, error) {
 	vSphereZoneList, err := wcpClient.ListVSphereZones()
 	if err != nil {

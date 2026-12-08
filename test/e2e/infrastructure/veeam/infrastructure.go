@@ -151,23 +151,34 @@ func (c *Client) addVCenter(ctx context.Context, spec VCenterSpec, credentialsID
 }
 
 // UnregisterVCenter removes a managed server that RegisterVCenter added, and
-// then its credentials record. Missing objects are ignored.
+// then its credentials record. Missing objects are ignored. The credentials
+// record is removed even when the managed server removal fails, so cleanup
+// never leaves it orphaned; failures are combined and returned together.
 func (c *Client) UnregisterVCenter(ctx context.Context, server ManagedServer, opts WaitOptions) error {
-	var s Session
+	var (
+		s    Session
+		errs []error
+	)
 
 	err := c.do(ctx, "DELETE", managedServersPath+"/"+server.ID, nil, &s)
 
 	switch {
 	case IsNotFound(err):
 	case err != nil:
-		return fmt.Errorf("failed to remove vCenter %s (%s) from veeam: %w", server.Name, server.ID, err)
+		errs = append(errs, fmt.Errorf("failed to remove vCenter %s (%s) from veeam: %w", server.Name, server.ID, err))
 	case s.ID != "":
 		if _, err := c.WaitForSession(ctx, s.ID, opts); err != nil {
-			return fmt.Errorf("failed to remove vCenter %s (%s) from veeam: %w", server.Name, server.ID, err)
+			errs = append(errs, fmt.Errorf("failed to remove vCenter %s (%s) from veeam: %w", server.Name, server.ID, err))
 		}
 	}
 
-	return c.deleteCredentials(ctx, server.CredentialsID)
+	// Always attempt the credentials removal: returning on the error above
+	// would leak the record on the appliance.
+	if delErr := c.deleteCredentials(ctx, server.CredentialsID); delErr != nil {
+		errs = append(errs, delErr)
+	}
+
+	return errors.Join(errs...)
 }
 
 func (c *Client) deleteCredentials(ctx context.Context, id string) error {

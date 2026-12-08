@@ -187,24 +187,24 @@ func (c *Client) CreateJob(ctx context.Context, name, repositoryID string, vm In
 	return job, nil
 }
 
-// StartJob starts an incremental run of a backup job.
-func (c *Client) StartJob(ctx context.Context, jobID string) (Session, error) {
+// startJob starts an incremental run of a backup job.
+func (c *Client) startJob(ctx context.Context, jobID string) (Session, error) {
 	var s Session
 	err := c.do(ctx, "POST", "/api/v1/jobs/"+jobID+"/start", map[string]any{"performActiveFull": false}, &s)
 
 	return s, err
 }
 
-// GetSession returns the current state of a session.
-func (c *Client) GetSession(ctx context.Context, id string) (Session, error) {
+// getSession returns the current state of a session.
+func (c *Client) getSession(ctx context.Context, id string) (Session, error) {
 	var s Session
 	err := c.do(ctx, "GET", "/api/v1/sessions/"+id, nil, &s)
 
 	return s, err
 }
 
-// SessionLog returns the session's log records as "<status> <title>" lines.
-func (c *Client) SessionLog(ctx context.Context, id string) ([]string, error) {
+// sessionLog returns the session's log records as "<status> <title>" lines.
+func (c *Client) sessionLog(ctx context.Context, id string) ([]string, error) {
 	var resp struct {
 		Records []struct {
 			Status string `json:"status"`
@@ -223,26 +223,51 @@ func (c *Client) SessionLog(ctx context.Context, id string) ([]string, error) {
 	return lines, nil
 }
 
+const (
+	// defaultWaitInterval is the poll interval used when WaitOptions.Interval
+	// is zero, which keeps a forgotten field from hot-polling the appliance.
+	defaultWaitInterval = 5 * time.Second
+	// defaultWaitTimeout bounds the whole wait when WaitOptions.Timeout is
+	// zero.
+	defaultWaitTimeout = 10 * time.Minute
+)
+
 // WaitOptions controls WaitForSession.
 type WaitOptions struct {
-	// Timeout bounds the whole wait.
+	// Timeout bounds the whole wait. Zero means defaultWaitTimeout.
 	Timeout time.Duration
 	// StartTimeout bounds how long the session may stay in the Starting
-	// state, so a job that never starts fails fast.
+	// state, so a job that never starts fails fast. Zero disables the check.
 	StartTimeout time.Duration
-	// Interval is the poll interval.
+	// Interval is the poll interval. Zero means defaultWaitInterval.
 	Interval time.Duration
+}
+
+// withDefaults returns a copy of o with zero values replaced by safe
+// defaults. StartTimeout is left as-is: zero intentionally disables the
+// starting-state check.
+func (o WaitOptions) withDefaults() WaitOptions {
+	if o.Interval == 0 {
+		o.Interval = defaultWaitInterval
+	}
+	if o.Timeout == 0 {
+		o.Timeout = defaultWaitTimeout
+	}
+
+	return o
 }
 
 // WaitForSession polls a session until it stops. It returns the final
 // session when it ended in Success or Warning, and a *SessionError when it
 // failed, timed out, or never left the Starting state.
 func (c *Client) WaitForSession(ctx context.Context, id string, opts WaitOptions) (Session, error) {
+	opts = opts.withDefaults()
+
 	deadline := time.Now().Add(opts.Timeout)
 	startDeadline := time.Now().Add(opts.StartTimeout)
 
 	for {
-		s, err := c.GetSession(ctx, id)
+		s, err := c.getSession(ctx, id)
 		if err != nil {
 			return s, err
 		}
@@ -267,7 +292,7 @@ func (c *Client) WaitForSession(ctx context.Context, id string, opts WaitOptions
 }
 
 func (c *Client) sessionError(ctx context.Context, reason string, s Session) error {
-	log, err := c.SessionLog(ctx, s.ID)
+	log, err := c.sessionLog(ctx, s.ID)
 	if err != nil {
 		log = []string{fmt.Sprintf("<failed to fetch session log: %v>", err)}
 	}
@@ -277,7 +302,7 @@ func (c *Client) sessionError(ctx context.Context, reason string, s Session) err
 
 // Backup runs the job and waits for the run to succeed.
 func (c *Client) Backup(ctx context.Context, jobID string, opts WaitOptions) (Session, error) {
-	s, err := c.StartJob(ctx, jobID)
+	s, err := c.startJob(ctx, jobID)
 	if err != nil {
 		return s, fmt.Errorf("failed to start veeam job %s: %w", jobID, err)
 	}
@@ -418,6 +443,8 @@ func (c *Client) DeleteJob(ctx context.Context, jobID string, opts WaitOptions) 
 // accepts a DELETE, and may even finish its session, before the object is
 // gone.
 func (c *Client) waitForGone(ctx context.Context, path, what string, opts WaitOptions) error {
+	opts = opts.withDefaults()
+
 	deadline := time.Now().Add(opts.Timeout)
 
 	for {

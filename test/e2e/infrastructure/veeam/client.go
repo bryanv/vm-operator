@@ -31,7 +31,21 @@ const (
 	// tokenMaxAge is how long an access token is reused before the client
 	// logs in again. VBR issues tokens that expire after 900 seconds.
 	tokenMaxAge = 10 * time.Minute
+
+	// maxErrBodyLen bounds the response body embedded in error messages so
+	// a multi-megabyte HTML error page cannot flood the test logs.
+	maxErrBodyLen = 512
 )
+
+// truncateBody caps s at maxErrBodyLen bytes, appending a marker when it
+// truncates.
+func truncateBody(s string) string {
+	if len(s) <= maxErrBodyLen {
+		return s
+	}
+
+	return s[:maxErrBodyLen] + "...(truncated)"
+}
 
 // SupportedAPIVersions lists the x-api-version values this client knows how
 // to speak, newest first. The first one the server accepts is used.
@@ -70,7 +84,7 @@ type ConnectError struct {
 }
 
 func (e *ConnectError) Error() string {
-	return fmt.Sprintf("veeam %s (server %q): %v", e.Kind, e.Server, e.Err)
+	return truncateBody(fmt.Sprintf("veeam %s (server %q): %v", e.Kind, e.Server, e.Err))
 }
 
 func (e *ConnectError) Unwrap() error {
@@ -207,7 +221,18 @@ func (c *Client) login(ctx context.Context) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(resp.Body)
+
+	// A failed body read is a transport problem, not an auth one, so it
+	// outranks the status code: an appliance that drops the connection
+	// mid-response must not be reported as a credential rejection.
+	if readErr != nil {
+		return &ConnectError{
+			Kind:   ErrorKindUnreachable,
+			Server: c.baseURL,
+			Err:    fmt.Errorf("failed to read login response: %w", readErr),
+		}
+	}
 
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -253,7 +278,7 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("veeam %s %s: HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+	return fmt.Sprintf("veeam %s %s: HTTP %d: %s", e.Method, e.Path, e.StatusCode, truncateBody(e.Body))
 }
 
 // IsNotFound reports whether err is an APIError with HTTP status 404.

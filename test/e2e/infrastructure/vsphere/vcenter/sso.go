@@ -4,17 +4,24 @@
 package vcenter
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/dcli"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/infrastructure/vsphere/ssh"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/redact"
 )
+
+// errNoSSHCommandRunner is returned by User.Create and User.Delete when the
+// user was built without an SSH command runner, which is required to run
+// dir-cli on the vCenter appliance.
+var errNoSSHCommandRunner = errors.New("vcenter.User: SSH command runner not configured")
 
 // sso contains helpers to manage users on a vCenter instance.
 // This can be useful when testing RBAC, for instance.
@@ -74,7 +81,7 @@ func (u *User) checkIfUserExists() (bool, error) {
 	// Check if the user already exists.
 	cmd := fmt.Sprintf("%s user find-by-name --account '%s' ", binaryPath, u.Credentials.Username)
 	cmd = addAdminCredentialsToCommand(cmd, u.adminCreds)
-	fmt.Printf("Running command %s\n", redact.RedactSensitiveFlags(cmd))
+	ginkgo.GinkgoWriter.Printf("Running command %s\n", redact.RedactSensitiveFlags(cmd))
 	result, err := u.cmdRunner.RunCommand(cmd)
 	// This command can fail either due to intermittent issues, or because
 	// the user does not exist. Either way, return false, and the
@@ -88,7 +95,7 @@ func (u *User) checkIfUserExists() (bool, error) {
 			return false, nil
 		}
 		// Lookup may have failed intermittently. Return an error.
-		fmt.Printf("Command output: %s\n", redact.RedactSensitiveOutput(string(result)))
+		ginkgo.GinkgoWriter.Printf("Command output: %s\n", redact.RedactSensitiveOutput(string(result)))
 
 		return false, err
 	}
@@ -101,7 +108,13 @@ func (u *User) checkIfUserExists() (bool, error) {
 //	It is idempotent in that if the given user already exists, it will not
 //	attempt to create them again (and simply succeed). This allows it to be
 //	retried in an Eventually() block safely.
+//
+// It returns errNoSSHCommandRunner if no SSH command runner was configured.
 func (u *User) Create() error {
+	if u.cmdRunner == nil {
+		return errNoSSHCommandRunner
+	}
+
 	if exists, err := u.checkIfUserExists(); err == nil && exists {
 		// NOOP if the user definitely exists. Otherwise, retry. Worst
 		// case, we intermittently failed to check and it'll error out
@@ -113,9 +126,9 @@ func (u *User) Create() error {
 
 	cmd := fmt.Sprintf("%s user create --account '%s' --user-password '%s' --first-name '%s First name' --last-name '%s Last name'", binaryPath, u.Credentials.Username, u.Credentials.Password, u.Credentials.Username, u.Credentials.Username)
 	cmd = addAdminCredentialsToCommand(cmd, u.adminCreds)
-	fmt.Printf("Running command %s\n", redact.RedactSensitiveFlags(cmd))
+	ginkgo.GinkgoWriter.Printf("Running command %s\n", redact.RedactSensitiveFlags(cmd))
 	result, err := u.cmdRunner.RunCommand(cmd)
-	fmt.Printf("Command output: %s\n", redact.RedactSensitiveOutput(string(result)))
+	ginkgo.GinkgoWriter.Printf("Command output: %s\n", redact.RedactSensitiveOutput(string(result)))
 
 	return err
 }
@@ -127,7 +140,13 @@ func (u *User) Create() error {
 // Delete runs dir-cli on the VC to delete the given user.
 // This method is idempotent, in that if the user is not found in dir-cli, it
 // simply exits as a NOOP without any error.
+//
+// It returns errNoSSHCommandRunner if no SSH command runner was configured.
 func (u *User) Delete() error {
+	if u.cmdRunner == nil {
+		return errNoSSHCommandRunner
+	}
+
 	if exists, err := u.checkIfUserExists(); err == nil && !exists {
 		// NOOP if the user definitely does not exist. Otherwise, retry. Worst
 		// case, we intermittently failed to check and it'll error out

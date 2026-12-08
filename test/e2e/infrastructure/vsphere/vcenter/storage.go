@@ -39,17 +39,22 @@ const (
 func GetStoragePolicyIDFromName(client *vim25.Client, profileName string) (string, error) {
 	pbmClient, err := pbm.NewClient(context.Background(), client)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
-	return pbmClient.ProfileIDByName(context.Background(), profileName)
+	policyID, err := pbmClient.ProfileIDByName(context.Background(), profileName)
+	if err != nil {
+		return "", fmt.Errorf("failed to look up storage policy %q by name: %w", profileName, err)
+	}
+
+	return policyID, nil
 }
 
 // GetOrCreateEncryptionStoragePolicy Gets already created Encryption Storage Policy ID or creates one if not found.
 func GetOrCreateEncryptionStoragePolicy(ctx context.Context, client *vim25.Client, profileName, wcpProfileID string) (string, error) {
 	pbmClient, err := pbm.NewClient(ctx, client)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
 	policyID, err := pbmClient.ProfileIDByName(ctx, profileName)
@@ -58,12 +63,15 @@ func GetOrCreateEncryptionStoragePolicy(ctx context.Context, client *vim25.Clien
 	}
 
 	if !strings.Contains(err.Error(), "no pbm profile found") {
-		return "", err
+		return "", fmt.Errorf("failed to look up storage policy %q by name: %w", profileName, err)
 	}
 
 	m, err := pbmClient.ProfileMap(ctx, wcpProfileID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to fetch WCP storage profile %q: %w", wcpProfileID, err)
+	}
+	if len(m.Profile) == 0 {
+		return "", fmt.Errorf("WCP storage profile %q not found on vCenter", wcpProfileID)
 	}
 
 	wcpProfile := m.Profile[0]
@@ -84,14 +92,19 @@ func GetOrCreateEncryptionStoragePolicy(ctx context.Context, client *vim25.Clien
 		Category: string(types.PbmProfileCategoryEnumREQUIREMENT),
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to build the create spec for storage policy %q: %w", profileName, err)
 	}
 
 	// Add wcpProfileID's capabilities - tagged shared datastore (sharedVmfs-0 / vsanDatastore)
 	// To see the result: govc storage.policy.info -dump "VM Service Encryption Policy"
-	subProfile := &createSpec.Constraints.(*types.PbmCapabilitySubProfileConstraints).SubProfiles[0]
+	constraints, ok := createSpec.Constraints.(*types.PbmCapabilitySubProfileConstraints)
+	if !ok || len(constraints.SubProfiles) == 0 {
+		return "", fmt.Errorf("unexpected constraints type %T on the create spec for storage policy %q",
+			createSpec.Constraints, profileName)
+	}
+	subProfile := &constraints.SubProfiles[0]
 	if p, ok := wcpProfile.(*types.PbmCapabilityProfile); ok {
-		if c, ok := p.Constraints.(*types.PbmCapabilitySubProfileConstraints); ok {
+		if c, ok := p.Constraints.(*types.PbmCapabilitySubProfileConstraints); ok && len(c.SubProfiles) > 0 {
 			subProfile.Capability = append(subProfile.Capability, c.SubProfiles[0].Capability...)
 		}
 	}
@@ -106,7 +119,7 @@ func GetOrCreateEncryptionStoragePolicy(ctx context.Context, client *vim25.Clien
 func GetOrCreateEZTStoragePolicy(ctx context.Context, client *vim25.Client, profileName, wcpProfileID string) (string, error) {
 	pbmClient, err := pbm.NewClient(ctx, client)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
 	// Check if policy already exists.
@@ -117,13 +130,16 @@ func GetOrCreateEZTStoragePolicy(ctx context.Context, client *vim25.Client, prof
 
 	// Check for not found error only then proceed for create.
 	if !strings.Contains(err.Error(), "no pbm profile found") {
-		return "", err
+		return "", fmt.Errorf("failed to look up storage policy %q by name: %w", profileName, err)
 	}
 
 	// Get the base WCP profile to inherit datastore tag/category capabilities.
 	m, err := pbmClient.ProfileMap(ctx, wcpProfileID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to fetch WCP storage profile %q: %w", wcpProfileID, err)
+	}
+	if len(m.Profile) == 0 {
+		return "", fmt.Errorf("WCP storage profile %q not found on vCenter", wcpProfileID)
 	}
 
 	wcpProfile := m.Profile[0]
@@ -145,15 +161,20 @@ func GetOrCreateEZTStoragePolicy(ctx context.Context, client *vim25.Client, prof
 		Category: string(types.PbmProfileCategoryEnumREQUIREMENT),
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to build the create spec for storage policy %q: %w", profileName, err)
 	}
 
 	// Add wcpProfileID's capabilities - tagged shared datastore (for placement).
 	// This inherits the tag/category from the base WCP profile
 	// (e.g., wcpglobal_tag/wcpglobal_tag_category).
-	subProfile := &createSpec.Constraints.(*types.PbmCapabilitySubProfileConstraints).SubProfiles[0]
+	constraints, ok := createSpec.Constraints.(*types.PbmCapabilitySubProfileConstraints)
+	if !ok || len(constraints.SubProfiles) == 0 {
+		return "", fmt.Errorf("unexpected constraints type %T on the create spec for storage policy %q",
+			createSpec.Constraints, profileName)
+	}
+	subProfile := &constraints.SubProfiles[0]
 	if p, ok := wcpProfile.(*types.PbmCapabilityProfile); ok {
-		if c, ok := p.Constraints.(*types.PbmCapabilitySubProfileConstraints); ok {
+		if c, ok := p.Constraints.(*types.PbmCapabilitySubProfileConstraints); ok && len(c.SubProfiles) > 0 {
 			// Copy all capabilities from the base profile (includes datastore tags)
 			subProfile.Capability = append(subProfile.Capability, c.SubProfiles[0].Capability...)
 		}
@@ -178,9 +199,14 @@ func createPbmProfile(
 	profile, err := pbmClient.CreateProfile(ctx, spec)
 	if err != nil {
 		if isPbmDuplicateNameFault(err) {
-			return pbmClient.ProfileIDByName(ctx, profileName)
+			profileID, lookupErr := pbmClient.ProfileIDByName(ctx, profileName)
+			if lookupErr != nil {
+				return "", fmt.Errorf(
+					"storage policy %q already exists but resolving its ID failed: %w", profileName, lookupErr)
+			}
+			return profileID, nil
 		}
-		return "", err
+		return "", fmt.Errorf("failed to create storage policy %q: %w", profileName, err)
 	}
 
 	return profile.UniqueId, nil
@@ -203,7 +229,7 @@ func isPbmDuplicateNameFault(err error) bool {
 func GetOrCreateVsanDirectStoragePolicyID(ctx context.Context, client *vim25.Client, profileName string) (string, error) {
 	pbmClient, err := pbm.NewClient(ctx, client)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
 	policyID, err := pbmClient.ProfileIDByName(ctx, profileName)
@@ -212,7 +238,7 @@ func GetOrCreateVsanDirectStoragePolicyID(ctx context.Context, client *vim25.Cli
 	}
 	// Check for not found error only then proceed for create
 	if !strings.Contains(err.Error(), "no pbm profile found") {
-		return "", err
+		return "", fmt.Errorf("failed to look up storage policy %q by name: %w", profileName, err)
 	}
 
 	createSpec, err := pbm.CreateCapabilityProfileSpec(pbm.CapabilityProfileCreateSpec{
@@ -231,7 +257,7 @@ func GetOrCreateVsanDirectStoragePolicyID(ctx context.Context, client *vim25.Cli
 		Category: string(types.PbmProfileCategoryEnumREQUIREMENT),
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to build the create spec for storage policy %q: %w", profileName, err)
 	}
 
 	return createPbmProfile(ctx, pbmClient, profileName, *createSpec)
@@ -436,7 +462,7 @@ func GetOrCreateTagStoragePolicy(
 
 	pbmClient, err := pbm.NewClient(ctx, client)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
 	policyID, err := pbmClient.ProfileIDByName(ctx, profileName)
@@ -445,7 +471,7 @@ func GetOrCreateTagStoragePolicy(
 	}
 
 	if !strings.Contains(err.Error(), "no pbm profile found") {
-		return "", err
+		return "", fmt.Errorf("failed to look up storage policy %q by name: %w", profileName, err)
 	}
 
 	createSpec, err := pbm.CreateCapabilityProfileSpec(pbm.CapabilityProfileCreateSpec{
@@ -464,7 +490,7 @@ func GetOrCreateTagStoragePolicy(
 		Category: string(types.PbmProfileCategoryEnumREQUIREMENT),
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to build the create spec for storage policy %q: %w", profileName, err)
 	}
 
 	return createPbmProfile(ctx, pbmClient, profileName, *createSpec)
@@ -479,12 +505,12 @@ func DeleteStoragePolicy(
 
 	pbmClient, err := pbm.NewClient(ctx, client)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create PBM client: %w", err)
 	}
 
 	outcomes, err := pbmClient.DeleteProfile(ctx, []types.PbmProfileId{{UniqueId: policyID}})
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to delete storage policy %s: %w", policyID, err)
 	}
 
 	// DeleteProfile reports a failure to delete a profile in its outcome

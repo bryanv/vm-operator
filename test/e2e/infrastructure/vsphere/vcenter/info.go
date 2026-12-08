@@ -5,7 +5,6 @@ package vcenter
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"time"
 
@@ -26,7 +25,9 @@ const (
 	clusterConfigMapName        = "wcp-cluster-config"
 	kubeSystemNamespace         = "kube-system"
 	clusterConfigJSONPathFilter = "jsonpath={.data.wcp-cluster-config\\.yaml}"
-	VCSSHPort                   = 22
+	// VCSSHPort is the TCP port the vCenter Server Appliance listens on for
+	// SSH. It is used to reach the appliance for dcli and dir-cli commands.
+	VCSSHPort = 22
 )
 
 // wcpClusterConfig holds the fields of the WCP cluster config that the E2E
@@ -40,7 +41,7 @@ type wcpClusterConfig struct {
 }
 
 // GetClusterMoIDFromKubeconfig uses the framework's current kubeconfig context to determine the MoID of the WCP enabled cluster.
-// This relies on the present of the wcp-cluster-config ConfigMap in kube-system
+// This relies on the presence of the wcp-cluster-config ConfigMap in kube-system
 // Only users in the Administrators@<domain> group can access this.
 func GetClusterMoIDFromKubeconfig(ctx context.Context, path string) string {
 	return getWCPClusterConfig(ctx, path).ClusterMoID
@@ -54,7 +55,7 @@ func GetSupervisorIDFromKubeconfig(ctx context.Context, path string) string {
 }
 
 // GetVCPNIDFromKubeconfig uses the framework's current kubeconfig context to determine the PNID of the VC that the WCP enabled cluster was deployed by.
-// This primarily relies of the VCSA_IP env variable that is setup during the gce2e runs
+// This primarily relies on the VCSA_IP env variable that is setup during the gce2e runs
 // As a fallback strategy it relies on the vc_pnid key present in the wcp-cluster-config ConfigMap in kube-system
 // Only users in the Administrators@<domain> group can access this.
 func GetVCPNIDFromKubeconfig(ctx context.Context, path string) string {
@@ -100,28 +101,26 @@ func CreateUserAndAssignToGrp(ctx context.Context, vimClient *vim25.Client, sshC
 }
 
 // getWCPClusterConfig is helper method to get the WCP cluster config.
+//
+// Failures cite only the kubeconfig path: a supervisor kubeconfig can embed
+// bearer tokens, so neither its contents nor the raw ConfigMap payload is ever
+// copied into a log line or assertion message.
 func getWCPClusterConfig(ctx context.Context, path string) wcpClusterConfig {
-	applyCmd := framework.NewCommand(
-		framework.WithCommand("cat"),
-		framework.WithArgs(path),
-	)
-
-	stdout, stderr, err := applyCmd.Run(ctx)
-	if err != nil {
-		fmt.Printf("stderr getting kubeconfig file: %s", string(stderr))
-		fmt.Printf("err getting kubeconfig file: %v", err)
-	}
-	// TODO: kubectl GET returns "Unable to connect to the server: Service Unavailable" sometimes. Add retry to further debugging.
 	var configYAML []byte
 
 	Eventually(func() error {
+		var err error
 		configYAML, err = framework.KubectlGet(ctx, path, "configmap", clusterConfigMapName, "-n", kubeSystemNamespace, "-o", clusterConfigJSONPathFilter)
 		return err
-	}, 5*time.Minute, 10*time.Second).ShouldNot(HaveOccurred(), "failed to get configmap %q/%q with jsonpath=%q. Kubeconfig file: %s", kubeSystemNamespace, clusterConfigMapName, clusterConfigJSONPathFilter, string(stdout))
+	}, 5*time.Minute, 10*time.Second).ShouldNot(HaveOccurred(),
+		"failed to get configmap %q/%q with jsonpath=%q using the kubeconfig at %s",
+		kubeSystemNamespace, clusterConfigMapName, clusterConfigJSONPathFilter, path)
 
 	var cfg wcpClusterConfig
-	err = yaml.Unmarshal(configYAML, &cfg)
-	Expect(err).NotTo(HaveOccurred(), "should be able to parse the WCP cluster config as YAML: %s", string(configYAML))
+	err := yaml.Unmarshal(configYAML, &cfg)
+	Expect(err).NotTo(HaveOccurred(),
+		"should be able to parse the WCP cluster config in configmap %q/%q (fetched with the kubeconfig at %s) as YAML",
+		kubeSystemNamespace, clusterConfigMapName, path)
 
 	return cfg
 }

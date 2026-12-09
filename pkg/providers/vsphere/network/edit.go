@@ -38,10 +38,31 @@ type AddInput struct {
 	// UnitNumber places the card at a unit number when not nil. The card's
 	// controller key is left for vSphere to resolve.
 	UnitNumber *int32
+
+	// CardType is the govmomi name of the card type to build, such as
+	// "vmxnet3" or "e1000e". When empty, BuildAdd builds a VMXNET3 card.
+	CardType string
 }
 
-// BuildAdd builds a new Ethernet card for an interface: a VMXNET3 card with
-// the target's backing and external ID, and the target's pinned MAC address
+// replacementCardTypes maps the concrete type of an observed adapter to the
+// govmomi name of the card type that replaces it. Only the types whose
+// Remove+Add replacement is validated are listed (research R14).
+var replacementCardTypes = map[string]string{
+	"VirtualVmxnet3": "vmxnet3",
+	"VirtualE1000e":  "e1000e",
+}
+
+// ReplacementCardType returns the govmomi name of the card type that replaces
+// an adapter of the given concrete type, such as "VirtualE1000e", so that a
+// replacement keeps the observed adapter type. It returns false for a type
+// whose replacement has not been validated, such as SR-IOV.
+func ReplacementCardType(observedType string) (string, bool) {
+	name, ok := replacementCardTypes[observedType]
+	return name, ok
+}
+
+// BuildAdd builds a new Ethernet card for an interface: a card of the
+// requested type, VMXNET3 by default, with the target's backing and external ID, and the target's pinned MAC address
 // as a manual address or else a generated address that vSphere assigns. The
 // MAC address is written as given. The card carries no key and no
 // connection information, so vSphere applies its connection defaults.
@@ -55,7 +76,11 @@ func BuildAdd(in AddInput) (vimtypes.BaseVirtualDevice, error) {
 
 	// TODO(T037): With Policy.AdapterTypes, honor an explicit spec.type, add
 	// an explicit default Connectable, and fold in compatible NIC tuning.
-	ethDev, err := object.EthernetCardTypes().CreateEthernetCard("vmxnet3", in.Backing)
+	cardType := in.CardType
+	if cardType == "" {
+		cardType = "vmxnet3"
+	}
+	ethDev, err := object.EthernetCardTypes().CreateEthernetCard(cardType, in.Backing)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create Ethernet card for network interface %q: %w",
 			in.Interface, err)

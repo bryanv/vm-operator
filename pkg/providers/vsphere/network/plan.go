@@ -396,7 +396,21 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 				// backing itself, so no new card is built.
 				continue
 			}
-			card, err := buildPlannedAdd(info.Interfaces[i], in)
+			// With ReplaceAttachments, a replacement keeps the adapter type it
+			// replaces, as the in-place edit it supersedes did. Any other
+			// card is a VMXNET3 card.
+			var cardType string
+			if action.Kind == ActionReplace && in.Policy.ReplaceAttachments {
+				name, ok := ReplacementCardType(adapters[action.Adapter].Type)
+				if !ok {
+					p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, fmt.Sprintf(
+						"%s waits because replacing an adapter of type %s is not supported",
+						action.Message, adapters[action.Adapter].Type))
+					continue
+				}
+				cardType = name
+			}
+			card, err := buildPlannedAdd(info.Interfaces[i], in, cardType)
 			if err != nil {
 				p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, err.Error())
 				continue
@@ -852,11 +866,16 @@ func pinToReplacedUnit(card vimtypes.BaseVirtualDevice, replaced ObservedAdapter
 // unit number, if any. Today's update path never places an added card, so
 // vSphere could otherwise choose a different unit number, and the next pass
 // would replace the card again.
-func buildPlannedAdd(iface InterfaceState, in PlanInput) (vimtypes.BaseVirtualDevice, error) {
+func buildPlannedAdd(
+	iface InterfaceState,
+	in PlanInput,
+	cardType string) (vimtypes.BaseVirtualDevice, error) {
+
 	add := AddInput{
 		Interface: iface.Spec.Name,
 		Target:    iface.Provider.Target,
 		Backing:   in.CardBackings[iface.Spec.Name],
+		CardType:  cardType,
 	}
 	if in.UnitNumbers {
 		add.UnitNumber = iface.Spec.UnitNumber

@@ -1775,6 +1775,67 @@ var _ = Describe("Attachment replacement", Label(testlabels.API), func() {
 		Expect(addedUnit(p)).To(BeNil())
 	})
 
+	Context("replacement adapter type", func() {
+		// typedPlan plans the replacement of the claimed adapter 4000 with
+		// the given card in place of the usual VMXNET3 card.
+		typedPlan := func(card vimtypes.BaseVirtualDevice, replaceAttachments bool) *network.Plan {
+			iface := numbered(readyIface("eth0", dvpgTarget(matchPGB)), 7)
+			info := matchInfo([]network.InterfaceState{iface}, card)
+			network.MatchInterfaces(ctx, info)
+			in := poweredOffInput("eth0")
+			in.UnitNumbers = true
+			in.Policy.ReplaceAttachments = replaceAttachments
+			return network.BuildPlan(info, in)
+		}
+
+		e1000e := func() *vimtypes.VirtualE1000e {
+			v := dvpgCard(4000, 7, matchPGA)
+			return &vimtypes.VirtualE1000e{VirtualEthernetCard: v.VirtualVmxnet.VirtualEthernetCard}
+		}
+
+		addedCard := func(p *network.Plan) vimtypes.BaseVirtualDevice {
+			GinkgoHelper()
+			for _, spec := range p.DeviceChanges().Specs() {
+				s := spec.GetVirtualDeviceConfigSpec()
+				if s.Operation == vimtypes.VirtualDeviceConfigSpecOperationAdd {
+					return s.Device
+				}
+			}
+			Fail("no added device")
+			return nil
+		}
+
+		It("Spec 021 T029: replaces a VMXNET3 adapter with a VMXNET3 card", func() {
+			p := typedPlan(dvpgCard(4000, 7, matchPGA), true)
+			expectReplace(p)
+			Expect(addedCard(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+		})
+
+		It("Spec 021 T029: replaces an E1000e adapter with an E1000e card", func() {
+			p := typedPlan(e1000e(), true)
+			expectReplace(p)
+			Expect(addedCard(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+			Expect(addedCard(p).GetVirtualDevice().UnitNumber).To(HaveValue(Equal(int32(7))))
+		})
+
+		It("Spec 021 T029: replaces an E1000e adapter with a VMXNET3 card without ReplaceAttachments, as today", func() {
+			p := typedPlan(e1000e(), false)
+			expectReplace(p)
+			Expect(addedCard(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+		})
+
+		It("Spec 021 T029: defers replacing an adapter whose type is not validated", func() {
+			v := dvpgCard(4000, 7, matchPGA)
+			p := typedPlan(&vimtypes.VirtualE1000{VirtualEthernetCard: v.VirtualVmxnet.VirtualEthernetCard}, true)
+			Expect(p.Actions).To(HaveLen(1))
+			Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualE1000 is not supported"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+	})
+
 	Context("Spec 021 T026: without ReplaceAttachments", func() {
 		DescribeTable("replaces the adapter",
 			func(kind network.MatchKind, mutableNetworks bool) {

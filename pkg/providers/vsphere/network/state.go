@@ -493,9 +493,6 @@ type Policy struct {
 	// AdapterTypes honors explicit interface adapter types and replaces an
 	// adapter whose type does not match.
 	AdapterTypes bool
-
-	// ChangeVersion guards NIC reconfigure tasks with the VM ChangeVersion.
-	ChangeVersion bool
 }
 
 // PolicyFromContext returns the network Policy for the current pass.
@@ -511,7 +508,6 @@ func PolicyFromContext(ctx context.Context) Policy {
 		ReplaceAttachments: false,
 		InterfaceStatus:    on,
 		AdapterTypes:       false,
-		ChangeVersion:      false,
 	}
 	if fn, ok := ctx.Value(policyOverrideContextKey).(func(*Policy)); ok && fn != nil {
 		fn(&p)

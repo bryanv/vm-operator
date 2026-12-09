@@ -322,7 +322,7 @@ func ProposedActions(info *Info, in PlanInput) []Action {
 
 	var actions []Action
 	for _, iface := range info.Interfaces {
-		actions = append(actions, decideInterface(info, iface, in))
+		actions = append(actions, decideInterface(iface, in))
 	}
 	for _, a := range info.Adapters {
 		if action, ok := decideAdapter(info, a); ok {
@@ -460,7 +460,7 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 
 // decideInterface decides the action for one desired interface, before
 // eligibility is considered.
-func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
+func decideInterface(iface InterfaceState, in PlanInput) Action {
 	r := iface.Provider
 	m := iface.Match
 	action := Action{Interface: iface.Spec.Name}
@@ -685,11 +685,8 @@ func deferIfBlocked(
 //   - VDS, named, NSX VPC, and NSX-T networks are validated live (research
 //     R1, R5, R14, and the VPC testbed; NSX-T is taken to behave as VPC, its
 //     other flavor), so an Add or Remove waits for power-off only when the
-//     configured provider or a desired interface's provider is unknown. An
-//     NSX adapter is never added live without its attachment ID, which gives
-//     it an NSX port that no provider resource tracks, or with an attachment
-//     ID that an observed adapter carries, which takes over that adapter's
-//     NSX port (VPC testbed). SR-IOV is not validated, so an SR-IOV adapter
+//     configured provider or a desired interface's provider is unknown. The
+//     SR-IOV is not validated, so an SR-IOV adapter
 //     is never added or removed live. SR-IOV adapters also report
 //     plugAndPlay=false, but hotRemoveSupported=true.
 //
@@ -769,8 +766,7 @@ func deferLive(
 }
 
 // liveValidated reports whether action is a change of a kind that has been
-// validated live: on a known network provider, not on an SR-IOV adapter, and
-// for an NSX adapter, with an attachment ID that no observed adapter carries.
+// validated live: on a known network provider and not on an SR-IOV adapter.
 func liveValidated(info *Info, action Action, in PlanInput) Verdict {
 	known := func(t pkgcfg.NetworkProviderType) bool {
 		switch t {
@@ -787,28 +783,6 @@ func liveValidated(info *Info, action Action, in PlanInput) Verdict {
 		if t := iface.Provider.Ref.Type; t != "" && !known(t) {
 			return unsupported("network interface %q uses the unknown network provider %q",
 				iface.Spec.Name, t)
-		}
-	}
-	if action.Kind == ActionAdd {
-		for _, iface := range info.Interfaces {
-			if iface.Spec.Name != action.Interface {
-				continue
-			}
-			t := iface.Provider.Target
-			if t == nil || t.Backing.Kind != BackingKindNSXSegment {
-				break
-			}
-			id := t.ExternalID
-			if id.Op != IntentSet || id.Value == "" {
-				return unsupported("the NSX attachment ID of network interface %q is not known", iface.Spec.Name)
-			}
-			for _, a := range info.Adapters {
-				if have := a.Attachment.ExternalID; have.Op == IntentSet && have.Value == id.Value {
-					return unsupported("adapter %d already carries the NSX attachment ID of network interface %q",
-						a.Key, iface.Spec.Name)
-				}
-			}
-			break
 		}
 	}
 	if action.Kind == ActionRemove {

@@ -1505,36 +1505,6 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 				Expect(card.MacAddress).To(Equal(matchMACB))
 			})
 
-			DescribeTable("defers a live Add without an attachment ID",
-				func(extID network.FieldIntent) {
-					p := matchAndPlan(ctx, matchInfo([]network.InterfaceState{nsxIface("eth0", extID)}), nsxInput())
-					Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
-					Expect(p.Actions[0].Proposed).To(Equal(network.ActionAdd))
-					Expect(p.Actions[0].Message).To(ContainSubstring(
-						`the NSX attachment ID of network interface "eth0" is not known`))
-					Expect(calls).To(BeZero())
-				},
-				Entry("Keep", keepIntent),
-				Entry("Set to an empty value", setIntent("")),
-			)
-
-			It("defers a live Add whose attachment ID an observed adapter carries", func() {
-				// The adapter is claimed by eth1, which keeps it, so eth0 is
-				// an Add that would duplicate the attachment ID.
-				eth1 := nsxIface("eth1", setIntent(matchExtA))
-				eth1.Provider.Target.MAC.Pinned = matchMACA
-				info := matchInfo(
-					[]network.InterfaceState{nsxIface("eth0", setIntent(matchExtA)), eth1},
-					nsxCard(4000, matchExtA, matchMACA))
-				in := nsxInput()
-				in.CardBackings = pgBackings("eth0", "eth1")
-				p := matchAndPlan(ctx, info, in)
-
-				Expect(p.Actions[0].Interface).To(Equal("eth0"))
-				Expect(p.Actions[0].Kind).To(Equal(network.ActionDeferred))
-				Expect(p.Actions[0].Message).To(ContainSubstring(
-					`adapter 4000 already carries the NSX attachment ID of network interface "eth0"`))
-			})
 		})
 
 		It("Spec 021 T031: defers a live Remove of an SR-IOV adapter even when eligible", func() {
@@ -1745,6 +1715,7 @@ var _ = Describe("Attachment replacement", Label(testlabels.API), func() {
 			network.SetInfoOwnedObjectsForTest(info, []ctrlclient.Object{
 				orphanNetOP("vm-net-a-eth0", "eth0", matchPGA),
 			})
+		default:
 		}
 		network.MatchInterfaces(ctx, info)
 		return info

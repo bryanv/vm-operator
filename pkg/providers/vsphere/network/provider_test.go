@@ -893,6 +893,12 @@ var _ = Describe("Provider status shapes", Label(testlabels.API), func() {
 			phase:  network.ResolutionPending,
 			reason: network.ReasonProviderStatusIncomplete,
 		}),
+		Entry("NCP ready without an interface ID", providerStatusCase{
+			providerType: pkgcfg.NetworkProviderTypeNSXT,
+			setStatus:    readyNCP(providerTestLSUUID, "", ""),
+			phase:        network.ResolutionPending,
+			reason:       network.ReasonProviderStatusIncomplete,
+		}),
 		Entry("NCP not ready", providerStatusCase{
 			providerType: pkgcfg.NetworkProviderTypeNSXT,
 			setStatus: func(obj ctrlclient.Object) {
@@ -1225,6 +1231,7 @@ var _ = Describe("Prepare", Label(testlabels.API), func() {
 			network.NCPCRName(providerTestVMName, "net-a", "eth0", true),
 			func(obj ctrlclient.Object) {
 				vnetIf := obj.(*ncpv1alpha1.VirtualNetworkInterface)
+				vnetIf.Status.InterfaceID = "iface-1"
 				vnetIf.Status.ProviderStatus = &ncpv1alpha1.VirtualNetworkInterfaceProviderStatus{
 					NsxLogicalSwitchID: providerTestLSUUID,
 				}

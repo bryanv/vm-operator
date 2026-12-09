@@ -1132,6 +1132,9 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			var (
 				interfaceName string
 				oldIP4        string
+				oldDeviceKey  int32
+				oldUnit       *int32
+				oldResources  map[string]k8stypes.UID
 			)
 
 			By("The interface has accepted guest data and the VM has a primary IP")
@@ -1146,7 +1149,14 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(BeEmpty())
 				interfaceName = s.Name
 				oldIP4 = vm.Status.Network.PrimaryIP4
+				oldDeviceKey = s.DeviceKey
+				oldUnit = s.UnitNumber
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report guest data for its interface", vmName)
+
+			var err error
+			oldResources, err = ownedNetworkProviderResources(ctx, svClusterClient, input.WCPNamespaceName, vmName)
+			Expect(err).ToNot(HaveOccurred(), "failed to list the network provider resources of VirtualMachine %s", vmName)
+			Expect(oldResources).ToNot(BeEmpty())
 
 			By("Power off the VM")
 			vmoperator.PowerOffVirtualMachineAndWait(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
@@ -1193,7 +1203,24 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 					"guest MAC %q is not the adapter MAC %q", s.IP.MACAddr, s.Hardware.MACAddress)
 				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(BeEmpty())
 				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(Equal(oldIP4))
+
+				// The attachment change is a replacement: the guest sees a
+				// new adapter at the same unit number.
+				g.Expect(s.DeviceKey).ToNot(Equal(oldDeviceKey), "the adapter was not replaced")
+				if oldUnit != nil {
+					g.Expect(s.UnitNumber).To(Equal(oldUnit), "the replacement is at a different unit number")
+				}
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report guest data for the new attachment", vmName)
+
+			By("The old network provider resource is retired")
+			Eventually(func(g Gomega) {
+				current, err := ownedNetworkProviderResources(ctx, svClusterClient, input.WCPNamespaceName, vmName)
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(current).To(HaveLen(len(oldResources)))
+				for k, uid := range oldResources {
+					g.Expect(current[k]).ToNot(Equal(uid), "old provider resource %s is still owned by the VM", k)
+				}
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s still owns its old provider resource", vmName)
 		})
 	})
 }

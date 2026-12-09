@@ -500,12 +500,12 @@ type Policy struct {
 // Each field is wired to pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 // by the last task of its delivery group. Until then, each field is a literal
 // false so the restructured code reproduces today's behavior even when the
-// capability is enabled. InterfaceStatus is wired.
+// capability is enabled. InterfaceStatus and ReplaceAttachments are wired.
 func PolicyFromContext(ctx context.Context) Policy {
 	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
 		LiveChanges:        false,
-		ReplaceAttachments: false,
+		ReplaceAttachments: on,
 		InterfaceStatus:    on,
 		AdapterTypes:       false,
 	}

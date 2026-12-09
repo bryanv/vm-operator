@@ -64,7 +64,7 @@ Keep one representation of each fact. An interface holds its API spec directly; 
 | `network/list_interfaces.go` | changed | `RetireProviderResources` with UID preconditions. |
 | `network/bootstrap.go` | changed | Extract `BuildBootstrap` for one device; `BuildBootstraps` keeps its complete-list contract. |
 | `session/session_vm_update_network.go` | new | Orchestration: `reconcileNetwork`, `addNetworkChanges`, `finishNetwork`. Keeps `session_vm_update.go` from growing further. |
-| `session/session_vm_update.go` | changed | Three dispatch sites call the helpers above; `doReconfigure` sets `ChangeVersion` when the policy allows. |
+| `session/session_vm_update.go` | changed | Three dispatch sites call the helpers above. |
 | `vmprovider_vm.go` | changed | Allocate state before status, inject the eligibility resolver, gate power-on, convert deferred retries into a final `RequeueError`. |
 | `vmlifecycle/update_status.go` | changed | Interface assembly from `Info`; spec-first entries and new fields when `Policy.InterfaceStatus`. |
 | `vmlifecycle/bootstrap.go`, `bootstrap_cloudinit.go` | changed | `UpdatedEthCards` removed. `DoBootstrap` keeps main's single customization hash (G15). |
@@ -318,7 +318,7 @@ Inside `doReconfigure`, the `vmconfig` reconcilers run as today:
 - `bootoptions` resolves a bootable interface name to the `Match` on its `st.Observed.Interfaces` entry. A numbered interface with no adapter yields no boot entry rather than another NIC (spec 008 G13).
 - `networkextraconfig` gets its `NICDeviceMatcher` from state rather than `DefaultNICMatcher`. `findOrCreateDeviceEdit` returns the planner's existing copy for that key. When none exists, it deep-copies the observed device instead of appending it directly. It skips any key the plan removes.
 
-After the existing empty-spec check, `doReconfigure` sets `configSpec.ChangeVersion = moVM.Config.ChangeVersion` only when `st.Policy.ChangeVersion` and `len(plan.Specs()) > 0`, reading the plan through `network.FromContext`. A successful task sets `st.Submitted = true` and returns `ErrReconfigure`, the existing barrier; the next pass observes the result.
+`doReconfigure` sets no `ConfigSpec.ChangeVersion` (owner decision 2026-12-09). A successful task sets `st.Submitted = true` and returns `ErrReconfigure`, the existing barrier; the next pass observes the result.
 
 If no task was needed, `finishNetwork` runs where `reconcileNetworkAndGuestCustomizationState` runs today:
 
@@ -550,7 +550,6 @@ The listing is a single labeled list split into `Info.Owned` (VM-owned, never ex
 | CR create/patch or list failure | wrapped error | Ordinary error: the pass ends unless the spec requests power-off (existing `IsOnToOff` escape). |
 | Unsupported live operation | nil; `Deferred` action | Condition names the interface and `PowerOffRequired`. |
 | NIC task submitted | `ErrReconfigure` | Existing barrier; the next pass observes. |
-| `ChangeVersion` conflict | wrapped task error | Ordinary retry; the next pass re-observes and replans. |
 | Cleanup failure | nil; `st.RequeueAfter` | Cleanup condition False; bootstrap and power-on unaffected. |
 
 ## Capability policy
@@ -565,7 +564,6 @@ type Policy struct {
 	ReplaceAttachments bool // replace today's same-name orphan edit too
 	InterfaceStatus bool // spec-first entries and new status fields
 	AdapterTypes    bool // honor explicit types; Replace on mismatch
-	ChangeVersion   bool // guard NIC tasks with ChangeVersion
 }
 
 func PolicyFromContext(ctx context.Context) Policy {
@@ -577,7 +575,6 @@ func PolicyFromContext(ctx context.Context) Policy {
 		ReplaceAttachments: on,
 		InterfaceStatus: on,
 		AdapterTypes:    on,
-		ChangeVersion:   on,
 	}
 }
 ```
@@ -587,7 +584,6 @@ With every field false, the restructured code reproduces today's results:
 - Attachment changes proven through the existing same-name orphan-CR association retain today’s Edit, preserving the observed concrete type and key. Existing unmatched/replacement cases retain Remove+Add. T012/T015 test both paths. Upcoming explicit interface `spec.type` support (G16/T037) takes precedence once activated: a requested type mismatch uses Remove+Add; omitted type continues to preserve matched hardware.
 - An Add of any type builds VMXNet3.
 - Status keeps Tools-reported entries.
-- No `ChangeVersion` is set.
 - Running-VM changes wait for power-off, except VPC restore. Before T026, `handleRestoredVPCInterfaces` found a running VM's restored adapter by MAC and edited it in place (same MAC, new external ID and backing). Since T026 (2026-11-30), matching claims that adapter as `MatchRestored` while the annotation is present, and the planner plans the live Edit regardless of `Policy.LiveChanges` and of a requested power-off; `handleRestoredVPCInterfaces` submits only those Edits in their own task, as before. A powered-off restore keeps Remove+Add.
 
 The intended differences are the G2 and G8 fixes:

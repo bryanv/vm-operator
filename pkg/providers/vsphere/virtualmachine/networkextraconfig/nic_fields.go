@@ -255,8 +255,7 @@ func desiredVNUMANodeID(iface vmopv1.VirtualMachineNetworkInterfaceSpec) *int32 
 //     existed.
 //
 // The new Edit is appended to cs rather than recorded in changes: changes
-// holds only the plan's own network changes, which is what decides whether
-// the reconfigure is guarded by the VM's ChangeVersion.
+// holds only the plan's own network changes.
 func findOrCreateDeviceEdit(
 	cs *vimtypes.VirtualMachineConfigSpec,
 	changes *network.DeviceChanges,

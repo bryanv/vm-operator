@@ -529,10 +529,8 @@ func deployJumpboxPodVM(ctx context.Context) {
 		Name:      consts.JumpboxPodVMName,
 		Namespace: wcpNamespaceName,
 	}
-	podVMYamlTemplate, err := manifestbuilders.BuildPodVMYamlTemplate(podTemplateConfig)
-	Expect(err).NotTo(HaveOccurred(), "failed to build jumpbox pod template due to %v", err)
-	Expect(podVMYamlTemplate).NotTo(BeEmpty())
+	pod, err := manifestbuilders.PodVM(podTemplateConfig)
+	Expect(err).NotTo(HaveOccurred(), "failed to build jumpbox pod")
 
-	vmsvcClusterProxy := svClusterProxy.(*common.VMServiceClusterProxy)
-	Expect(vmsvcClusterProxy.ApplyWithArgs(ctx, podVMYamlTemplate)).To(Succeed(), "failed to create jumpbox PodVM")
+	Expect(ctrlclient.IgnoreAlreadyExists(svClusterProxy.GetClient().Create(ctx, pod))).To(Succeed(), "failed to create jumpbox PodVM")
 }

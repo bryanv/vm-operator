@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -1557,7 +1558,7 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 	})
 
 	Context("Edit and Replace", func() {
-		It("Spec 021 T031: defers a Replace while running even when eligible", func() {
+		It("Spec 021 T033: defers a Replace without ReplaceAttachments even when eligible", func() {
 			info := matchInfo([]network.InterfaceState{readyIface("eth0", dvpgTarget(matchPGB))},
 				dvpgCard(4000, 7, matchPGA))
 			p := matchAndPlan(ctx, info, liveInput(photon(), "eth0"))
@@ -1569,7 +1570,7 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 			Expect(calls).To(BeZero())
 		})
 
-		It("Spec 021 T031: defers an Edit while running even when eligible", func() {
+		It("Spec 021 T033: never applies a same-name orphan Edit live, even when eligible", func() {
 			observed := e1000eCard(4000, matchPGA, "", "00:50:56:00:00:99", "subnet-old")
 			observed.UnitNumber = ptr.To[int32](7)
 			target := &network.Attachment{
@@ -1589,6 +1590,205 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 			Expect(p.Actions[0].Proposed).To(Equal(network.ActionEdit))
 			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
 			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+	})
+
+	Context("Spec 021 T033: live Replace", func() {
+		// replaceInfo has eth0, unnumbered unless unit is set, claimed by
+		// identity to card at unit 7 and re-pointed from matchPGA to
+		// matchPGB.
+		replaceInfo := func(card vimtypes.BaseVirtualDevice, unit *int32) *network.Info {
+			iface := readyIface("eth0", dvpgTarget(matchPGB))
+			if unit != nil {
+				iface = numbered(iface, *unit)
+			}
+			info := matchInfo([]network.InterfaceState{iface}, card)
+			if unit == nil {
+				// MatchInterfaces claims by identity only an adapter that
+				// satisfies the Ready target, so the claim is set directly.
+				info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: 4000}
+				info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+			}
+			return info
+		}
+
+		replaceInput := func(e network.Eligibility) network.PlanInput {
+			in := liveInput(e, "eth0")
+			in.UnitNumbers = true
+			in.Policy.ReplaceAttachments = true
+			return in
+		}
+
+		e1000e := func() *vimtypes.VirtualE1000e {
+			v := dvpgCard(4000, 7, matchPGA)
+			return &vimtypes.VirtualE1000e{VirtualEthernetCard: v.VirtualVmxnet.VirtualEthernetCard}
+		}
+
+		addedDevice := func(p *network.Plan) vimtypes.BaseVirtualDevice {
+			GinkgoHelper()
+			for _, spec := range p.DeviceChanges().Specs() {
+				s := spec.GetVirtualDeviceConfigSpec()
+				if s.Operation == vimtypes.VirtualDeviceConfigSpecOperationAdd {
+					return s.Device
+				}
+			}
+			Fail("no added device")
+			return nil
+		}
+
+		expectLiveReplace := func(p *network.Plan) {
+			GinkgoHelper()
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace"}))
+			Expect(specOps(p)).To(Equal([]string{
+				"remove:4000", fmt.Sprintf("add:%d", p.Actions[0].DeviceKey),
+			}))
+			// Research R5: an Add into an occupied unit fails on the host
+			// after the old card is removed, so the replacement must take
+			// the unit the removal frees, and no other.
+			Expect(addedDevice(p).GetVirtualDevice().UnitNumber).To(HaveValue(Equal(int32(7))))
+		}
+
+		It("replaces an eligible unnumbered adapter at its unit number in one change set", func() {
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil), replaceInput(photon()))
+			expectLiveReplace(p)
+			Expect(addedDevice(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+			Expect(calls).To(Equal(1))
+		})
+
+		It("replaces an eligible numbered adapter at its declared unit number", func() {
+			info := replaceInfo(dvpgCard(4000, 7, matchPGA), ptr.To[int32](7))
+			p := matchAndPlan(ctx, info, replaceInput(photon()))
+			Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchUnitNumber))
+			expectLiveReplace(p)
+		})
+
+		It("ProposedActions agrees that the Replace is applied live", func() {
+			actions := network.ProposedActions(
+				replaceInfo(dvpgCard(4000, 7, matchPGA), nil), replaceInput(photon()))
+			Expect(actions).To(HaveLen(1))
+			Expect(actions[0].Kind).To(Equal(network.ActionReplace))
+		})
+
+		It("defers a Replace of an adapter type that is not hot-removable", func() {
+			// eligOption's E1000e is hot-addable but not hot-removable.
+			p := network.BuildPlan(replaceInfo(e1000e(), nil), replaceInput(photon()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualE1000e devices cannot be hot-removed"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("defers a Replace of an adapter type that is not hot-addable", func() {
+			opt := eligOption()
+			opt.HardwareOptions.VirtualDeviceOption[1] = eligDevice("VirtualVmxnet3", false, true)
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil),
+				replaceInput(network.NewEligibility(opt, eligPhoton)))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualVmxnet3 devices cannot be hot-added"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("defers a Replace on a guest without PCI hot plug", func() {
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil),
+				replaceInput(network.NewEligibility(eligOption(), eligWinNT)))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Message).To(ContainSubstring("does not support PCI hot plug"))
+		})
+
+		It("defers a Replace when the eligibility is unknown", func() {
+			in := replaceInput(network.Eligibility{})
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+		})
+
+		It("defers a Replace while a power-off is requested", func() {
+			in := replaceInput(photon())
+			in.DesiredPowerState = vmopv1.VirtualMachinePowerStateOff
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(calls).To(BeZero())
+		})
+
+		It("defers a Replace with an unknown network provider", func() {
+			in := replaceInput(photon())
+			in.ProviderType = ""
+			p := network.BuildPlan(replaceInfo(dvpgCard(4000, 7, matchPGA), nil), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+		})
+
+		It("defers a Replace of an adapter claimed only by position", func() {
+			info := replaceInfo(dvpgCard(4000, 7, matchPGA), nil)
+			info.Interfaces[0].Match = network.Match{Kind: network.MatchPositional, AdapterKey: 4000}
+			p := network.BuildPlan(info, replaceInput(photon()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("only by its position"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("still replaces an adapter claimed only by position while powered off", func() {
+			info := replaceInfo(dvpgCard(4000, 7, matchPGA), nil)
+			info.Interfaces[0].Match = network.Match{Kind: network.MatchPositional, AdapterKey: 4000}
+			in := replaceInput(photon())
+			in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+			p := network.BuildPlan(info, in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace"}))
+		})
+
+		// Owner decision 2026-12-10: a replacement that keeps the MAC address
+		// is applied live too. vSphere reuses the device key (research R14),
+		// so a stale guest report passes the identity checks until Tools
+		// reports again, which is brief (R1).
+		It("replaces an adapter live when the new card keeps the adapter's MAC address", func() {
+			card := dvpgCard(4000, 7, matchPGA)
+			target := dvpgTarget(matchPGB)
+			target.MAC.Pinned = strings.ToUpper(card.MacAddress)
+			info := replaceInfo(card, nil)
+			info.Interfaces[0].Provider.Target = target
+			p := network.BuildPlan(info, replaceInput(photon()))
+			expectLiveReplace(p)
+		})
+
+		It("replaces an adapter live when the new card's pinned MAC address differs", func() {
+			card := dvpgCard(4000, 7, matchPGA)
+			target := dvpgTarget(matchPGB)
+			target.MAC.Pinned = "00:50:56:00:02:01"
+			info := replaceInfo(card, nil)
+			info.Interfaces[0].Provider.Target = target
+			p := network.BuildPlan(info, replaceInput(photon()))
+			expectLiveReplace(p)
+		})
+
+		It("defers a Replace of an adapter type that cannot be replaced as a failed device change", func() {
+			v := dvpgCard(4000, 7, matchPGA)
+			card := &vimtypes.VirtualE1000{VirtualEthernetCard: v.VirtualVmxnet.VirtualEthernetCard}
+			p := network.BuildPlan(replaceInfo(card, nil), replaceInput(photon()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("keeps a live Replace together with an independent live Add", func() {
+			info := matchInfo([]network.InterfaceState{
+				readyIface("eth0", dvpgTarget(matchPGB)),
+				readyIface("eth1", dvpgTarget(matchPGA)),
+			}, dvpgCard(4000, 7, matchPGA))
+			info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: 4000}
+			info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+			info.Interfaces[1].Match = network.Match{Kind: network.MatchNone}
+			in := liveInput(photon(), "eth0", "eth1")
+			in.Policy.ReplaceAttachments = true
+			p := network.BuildPlan(info, in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace", "eth1=Add"}))
+			Expect(specOps(p)).To(HaveLen(3))
+			Expect(specOps(p)[0]).To(Equal("remove:4000"))
+			Expect(calls).To(Equal(1))
 		})
 	})
 

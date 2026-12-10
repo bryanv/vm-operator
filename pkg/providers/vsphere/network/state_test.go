@@ -77,10 +77,11 @@ var _ = Describe("ReconcileState", Label(testlabels.API), func() {
 					config.Features.VMNetworkHotPlug = true
 				})
 			Expect(pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug).To(BeTrue())
-			// Spec 021 T025 wires InterfaceStatus and T029 wires
-			// ReplaceAttachments. The other fields are wired by the last
-			// task of their delivery groups.
+			// Spec 021 T025 wires InterfaceStatus, T029 wires
+			// ReplaceAttachments, and T033 wires LiveChanges. AdapterTypes
+			// is wired by T037.
 			Expect(network.PolicyFromContext(ctx)).To(Equal(network.Policy{
+				LiveChanges:        true,
 				ReplaceAttachments: true,
 				InterfaceStatus:    true,
 			}))

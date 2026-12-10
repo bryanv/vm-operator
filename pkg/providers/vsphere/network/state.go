@@ -506,11 +506,12 @@ type Policy struct {
 // Each field is wired to pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 // by the last task of its delivery group. Until then, each field is a literal
 // false so the restructured code reproduces today's behavior even when the
-// capability is enabled. InterfaceStatus and ReplaceAttachments are wired.
+// capability is enabled. LiveChanges, InterfaceStatus, and ReplaceAttachments
+// are wired.
 func PolicyFromContext(ctx context.Context) Policy {
 	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
-		LiveChanges:        false,
+		LiveChanges:        on,
 		ReplaceAttachments: on,
 		InterfaceStatus:    on,
 		AdapterTypes:       false,
@@ -530,6 +531,24 @@ func WithPolicyOverride(
 	fn func(*Policy)) context.Context {
 
 	return context.WithValue(parent, policyOverrideContextKey, fn)
+}
+
+// WithEligibilityOverride returns a new context in which
+// EligibilityOverrideFromContext returns fn. It is a test seam that lets a
+// test against a simulator, whose configuration option supports no live
+// device change, exercise the live paths. Production code must not use it.
+func WithEligibilityOverride(
+	parent context.Context,
+	fn func() Eligibility) context.Context {
+
+	return context.WithValue(parent, eligibilityOverrideContextKey, fn)
+}
+
+// EligibilityOverrideFromContext returns the Eligibility resolver set with
+// WithEligibilityOverride, if any.
+func EligibilityOverrideFromContext(ctx context.Context) (func() Eligibility, bool) {
+	fn, ok := ctx.Value(eligibilityOverrideContextKey).(func() Eligibility)
+	return fn, ok && fn != nil
 }
 
 // ObservationIdentity ties an observation snapshot to the inputs it was
@@ -796,6 +815,14 @@ type ConnectionState struct {
 	// AllowGuestControl indicates the guest may connect or disconnect the
 	// device.
 	AllowGuestControl bool
+
+	// Status is the device's connection status, e.g. "ok" or
+	// "unrecoverableError". It is meaningful only while the VM is powered on,
+	// and empty when vSphere does not report it. A successful reconfigure
+	// does not prove a working card: research R5 found that a hot-added card
+	// on a missing portgroup is left disconnected with an unrecoverable
+	// error.
+	Status string
 }
 
 // ObservedAdapter is a read-only, normalized view of one of the VM's virtual
@@ -900,8 +927,9 @@ const (
 type contextKey uint8
 
 const (
-	stateContextKey          contextKey = 0
-	policyOverrideContextKey contextKey = 1
+	stateContextKey               contextKey = 0
+	policyOverrideContextKey      contextKey = 1
+	eligibilityOverrideContextKey contextKey = 2
 )
 
 // WithContext returns a new context with the provided reconcile state.

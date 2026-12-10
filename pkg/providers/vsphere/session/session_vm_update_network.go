@@ -5,6 +5,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -13,6 +14,7 @@ import (
 
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
 	pkgerr "github.com/vmware-tanzu/vm-operator/pkg/errors"
+	pkglog "github.com/vmware-tanzu/vm-operator/pkg/log"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/network"
 	"github.com/vmware-tanzu/vm-operator/pkg/providers/vsphere/vmlifecycle"
 	pkgrecord "github.com/vmware-tanzu/vm-operator/pkg/record"
@@ -145,6 +147,45 @@ func addNetworkChanges(
 
 	configSpec.DeviceChange = append(configSpec.DeviceChange, specs...)
 	st.Submitted = true
+}
+
+// recordNetworkDeviceFaults records on the network state of ctx the faults
+// of a failed reconfigure, whose device changes were deviceChanges, that
+// name one of the planned network device changes, and logs them. It runs for
+// every failed reconfigure; one that submitted no network change attributes
+// nothing.
+func recordNetworkDeviceFaults(
+	ctx context.Context,
+	deviceChanges []vimtypes.BaseVirtualDeviceConfigSpec,
+	err error) {
+
+	st, ok := network.FromContext(ctx)
+	if !ok || st.Plan == nil {
+		return
+	}
+
+	faults := network.AttributeDeviceFaults(st.Observed, st.Plan, deviceChanges, err)
+	logger := pkglog.FromContextOrDefault(ctx)
+	for _, f := range faults {
+		logger.Info("Network device change failed",
+			"interface", f.Interface,
+			"adapter", f.Adapter,
+			"message", f.Message)
+	}
+	st.DeviceFaults = append(st.DeviceFaults, faults...)
+}
+
+// markNetworkDeviceFaults shows the network device faults of the pass on the
+// interfaces' status entries. It runs after the pass's reconfigure, with
+// network.Policy.InterfaceStatus.
+func markNetworkDeviceFaults(
+	vmCtx pkgctx.VirtualMachineContext,
+	st *network.ReconcileState) {
+
+	if !st.Policy.InterfaceStatus || len(st.DeviceFaults) == 0 {
+		return
+	}
+	vmlifecycle.MarkNetworkInterfaceDeviceFaults(vmCtx.VM, st.DeviceFaults)
 }
 
 // setNetworkReadyCondition writes the VM's VirtualMachineNetworkReady

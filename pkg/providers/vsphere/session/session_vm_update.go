@@ -309,6 +309,10 @@ func (s *Session) reconcilePoweredOffOrPoweredOnVM(
 	// st.Submitted when it runs, i.e. after any reconfigure of this pass.
 	defer s.retireNetworkResources(vmCtx, st)
 
+	// A failed reconfigure of this pass records the network device changes
+	// its fault names, which the interfaces' status entries then show.
+	defer markNetworkDeviceFaults(vmCtx, st)
+
 	switch vmCtx.MoVM.Runtime.PowerState {
 	case vimtypes.VirtualMachinePowerStatePoweredOn:
 
@@ -409,6 +413,7 @@ func (s *Session) handleRestoredVPCInterfaces(
 	st.Submitted = true
 
 	if _, err := res.NewVMFromObject(vcVM).Reconfigure(vmCtx, &configSpec); err != nil {
+		recordNetworkDeviceFaults(vmCtx, configSpec.DeviceChange, err)
 		return fmt.Errorf("failed to reconfigure restored network devices: %w", err)
 	}
 
@@ -1480,6 +1485,7 @@ func doReconfigure(
 	UpdateVMGuestIDReconfiguredCondition(vm, configSpec, taskInfo)
 
 	if err != nil {
+		recordNetworkDeviceFaults(ctx, configSpec.DeviceChange, err)
 		return err
 	}
 

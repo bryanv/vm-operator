@@ -457,8 +457,10 @@ func (s *Session) poweredOnReconfigure(
 		return fmt.Errorf("update CD-ROM device connection error: %w", err)
 	}
 
-	// Without Policy.LiveChanges, the planner defers every hardware change
-	// while the VM is powered on, so this adds nothing yet.
+	// The planner keeps only the changes that can be applied live: none
+	// without Policy.LiveChanges, and otherwise the eligible Adds, Removes,
+	// and same-unit Replaces. They share this reconfigure with the VM's other
+	// powered-on changes.
 	addNetworkChanges(vmCtx, configSpec)
 
 	reconfigErr := doReconfigure(

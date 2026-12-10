@@ -229,8 +229,8 @@ type PlanInput struct {
 
 	// ProviderType is the configured network provider type of the
 	// Supervisor. Live changes are applied only when it and every desired
-	// interface's provider are VDS, the only provider validated live so far
-	// (research R1, R5, R14).
+	// interface's provider are known: VDS, named, NSX-T, or NSX VPC (research
+	// R1, R5, R14, and the VPC testbed).
 	ProviderType pkgcfg.NetworkProviderType
 
 	// Eligibility returns the VM's live-change Eligibility. It is called at
@@ -694,8 +694,29 @@ func deferIfBlocked(
 //   - An Add needs the destination card type to be hot-addable, and a Remove
 //     needs the observed card type to be hot-removable, both on a guest that
 //     supports PCI hot plug (Eligibility). An unknown answer is unsupported.
-//   - Edit, Disconnect, and Replace wait for power-off until T033 validates
-//     them live.
+//   - A Replace, i.e. an attachment change, needs both: the observed card
+//     type hot-removable and the replacement card type, which with
+//     Policy.ReplaceAttachments is the same type, hot-addable. It is
+//     applied as a Remove and an Add at the same unit number in one task, so
+//     the guest sees a new adapter (owner decision, 2026-11-30). Without
+//     Policy.ReplaceAttachments the replacement is a VMXNET3 card at a unit
+//     number vSphere picks, so it waits for power-off, as before. A Replace
+//     of an adapter whose type cannot be replaced is left to BuildPlan,
+//     which defers it with PlanReasonDeviceChangeFailed, since a power-off
+//     would not help.
+//   - A live Replace waits for power-off when the adapter is claimed only by
+//     position, the weakest match evidence, which never happens with
+//     VMNetworkUnitNumbers once unit numbers are backfilled. A Replace whose
+//     new card keeps the adapter's MAC address is applied live: vSphere
+//     reuses the device key (research R14), so until Tools reports again, a
+//     guest report for the removed adapter passes the identity checks, but
+//     the guest's NIC report empties for 10 to 30 seconds after a hot-plug
+//     (R1) and then reflects the guest's own state, so the window is short
+//     (owner decision, 2026-12-10).
+//   - An Edit other than the VPC restore Edit is never applied live: an
+//     attachment Edit can change the effective MAC address, of which the
+//     guest is not notified (research GV), and every attachment change is a
+//     Replace with Policy.ReplaceAttachments anyway.
 //   - VDS, named, NSX VPC, and NSX-T networks are validated live (research
 //     R1, R5, R14, and the VPC testbed; NSX-T is taken to behave as VPC, its
 //     other flavor), so an Add or Remove waits for power-off only when the
@@ -764,8 +785,17 @@ func deferLive(
 		} else {
 			v = eligibility().HotRemove(DeviceTypeName(dev))
 		}
-	case ActionEdit, ActionReplace:
-		// TODO(T033): Apply the combinations T005 validated live.
+	case ActionReplace:
+		if !in.Policy.ReplaceAttachments {
+			return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
+				"%s requires the VM to be powered off", action.Message)), true
+		}
+		var replaceable bool
+		if v, replaceable = liveReplaceVerdict(info, action, eligibility); !replaceable {
+			// BuildPlan defers it with PlanReasonDeviceChangeFailed.
+			return action, false
+		}
+	case ActionEdit:
 		return deferred(action, PlanReasonPowerOffRequired, fmt.Sprintf(
 			"%s requires the VM to be powered off", action.Message)), true
 	case ActionNoOp, ActionDeferred:
@@ -777,6 +807,50 @@ func deferLive(
 			"%s requires the VM to be powered off because %s", action.Message, v.Message)), true
 	}
 	return action, false
+}
+
+// liveReplaceVerdict returns whether a Replace, with Policy.ReplaceAttachments,
+// can be applied while the VM is powered on (see deferLive). It returns false
+// as its second result when the observed adapter's type cannot be replaced at
+// all, which BuildPlan reports instead.
+func liveReplaceVerdict(
+	info *Info,
+	action Action,
+	eligibility func() Eligibility) (Verdict, bool) {
+
+	var (
+		a     ObservedAdapter
+		found bool
+	)
+	for _, o := range info.Adapters {
+		if o.Key == action.Adapter {
+			a, found = o, true
+			break
+		}
+	}
+	var iface InterfaceState
+	for _, i := range info.Interfaces {
+		if i.Spec.Name == action.Interface {
+			iface = i
+			break
+		}
+	}
+	switch {
+	case !found || a.device == nil:
+		return unsupported("adapter %d is not observed", action.Adapter), true
+	case iface.Match.Kind == MatchPositional:
+		return unsupported("adapter %d is matched to network interface %q only by its position",
+			action.Adapter, action.Interface), true
+	}
+	if _, ok := ReplacementCardType(a.Type); !ok {
+		return Verdict{}, false
+	}
+	// The replacement keeps the adapter's type, so the same type must be both
+	// hot-removable and hot-addable.
+	if v := eligibility().HotRemove(a.Type); !v.Supported {
+		return v, true
+	}
+	return eligibility().HotAdd(a.Type), true
 }
 
 // liveValidated reports whether action is a change of a kind that has been

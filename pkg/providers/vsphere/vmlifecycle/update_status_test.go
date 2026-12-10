@@ -2268,6 +2268,102 @@ var _ = Describe("UpdateStatus", func() {
 				})
 			})
 
+			// Spec 021 T033: a live attachment change replaces the adapter at
+			// the same unit number while the guest keeps running, so Tools
+			// can still report the removed adapter for a while (research R1).
+			Context("Spec 021 T033: guest invalidation after a live replacement", func() {
+				BeforeEach(func() {
+					// eth0's adapter 4000 was replaced by 4002 at the same
+					// unit, with a new MAC address. Tools still reports the
+					// removed adapter, and Guest.IpAddress is its address.
+					info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: key2}
+					info.Adapters[0] = adapter(key2, 7, mac2)
+					delete(data.NetworkDeviceKeysToSpecIdx, key0)
+					data.NetworkDeviceKeysToSpecIdx[key2] = 0
+				})
+
+				It("Spec 021 T033: does not attribute the removed adapter's guest data to its replacement", func() {
+					s := entry(eth0)
+					Expect(s.DeviceKey).To(Equal(key2))
+					Expect(s.Hardware).ToNot(BeNil())
+					Expect(s.Hardware.MACAddress).To(Equal(mac2))
+					Expect(s.IP).To(BeNil())
+					c := cond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)
+					Expect(c.Status).ToNot(Equal(metav1.ConditionTrue))
+					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionReady, metav1.ConditionTrue, "")
+					// The guest's primary address is the removed adapter's.
+					Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+				})
+
+				When("vSphere reused the removed adapter's device key", func() {
+					// Research R14: a same-unit replacement gets the removed
+					// adapter's device key, so only the new MAC address
+					// tells the stale report apart.
+					BeforeEach(func() {
+						info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: key0}
+						info.Adapters[0] = adapter(key0, 7, mac2)
+						delete(data.NetworkDeviceKeysToSpecIdx, key2)
+						data.NetworkDeviceKeysToSpecIdx[key0] = 0
+					})
+
+					It("Spec 021 T033: does not accept the stale report, which names the old MAC address", func() {
+						s := entry(eth0)
+						Expect(s.DeviceKey).To(Equal(key0))
+						Expect(s.Hardware.MACAddress).To(Equal(mac2))
+						Expect(s.IP).To(BeNil())
+						c := cond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)
+						Expect(c.Status).ToNot(Equal(metav1.ConditionTrue))
+						Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(BeEmpty())
+					})
+				})
+
+				When("Tools reports the replacement", func() {
+					const ip2 = "192.168.30.2"
+
+					BeforeEach(func() {
+						vmCtx.MoVM.Guest.Net[0] = guestNIC(key2, mac2, ip2)
+						vmCtx.MoVM.Guest.IpAddress = ip2
+					})
+
+					It("Spec 021 T033: accepts the report and publishes its primary IP", func() {
+						expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid,
+							metav1.ConditionTrue, "")
+						Expect(entry(eth0).IP).ToNot(BeNil())
+						Expect(entry(eth0).IP.MACAddr).To(Equal(mac2))
+						Expect(vmCtx.VM.Status.Network.PrimaryIP4).To(Equal(ip2))
+					})
+				})
+			})
+
+			// Spec 021 T033: a reconfigure that succeeds does not prove a
+			// working card (research R5).
+			Context("Spec 021 T033: an adapter with an unrecoverable connection error", func() {
+				BeforeEach(func() {
+					info.Adapters[1].Connect.Connected = false
+					info.Adapters[1].Connect.Status = string(vimtypes.VirtualDeviceConnectInfoStatusUnrecoverableError)
+				})
+
+				It("Spec 021 T033: is not HardwareReady while the VM is powered on", func() {
+					expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+						metav1.ConditionFalse, vmlifecycle.NetworkInterfaceConnectionFailedReason)
+					expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+						metav1.ConditionFalse, vmlifecycle.NetworkInterfaceConnectionFailedReason)
+					expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+						metav1.ConditionTrue, "")
+				})
+
+				When("the VM is powered off", func() {
+					BeforeEach(func() {
+						vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+					})
+
+					It("Spec 021 T033: is HardwareReady, since the status describes no connection attempt", func() {
+						expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+							metav1.ConditionTrue, "")
+					})
+				})
+			})
+
 			Context("Spec 021 T025: spec-first status feedback", func() {
 				const (
 					unit2 = int32(9)

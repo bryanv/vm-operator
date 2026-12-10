@@ -2234,6 +2234,175 @@ func vmNetworkTests() {
 						Entry("Spec 021 T026: is edited in place without it, as today", false),
 					)
 
+					// Spec 021 T033: with live changes, a running VM's re-point
+					// is a same-unit Remove+Add in one reconfigure, without a
+					// power cycle. vcsim's configuration option supports no
+					// live change, so the Eligibility is overridden.
+					Context("Spec 021 T033: a live re-point", func() {
+						BeforeEach(func() {
+							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+								p.InterfaceStatus = true
+								p.LiveChanges = true
+								p.ReplaceAttachments = true
+							})
+							parentCtx = network.WithEligibilityOverride(parentCtx, hotPlugEligibility)
+						})
+
+						AfterEach(func() {
+							ctx.SimulatorContext().Map.Handler = nil
+						})
+
+						card := func(vcVM *object.VirtualMachine) vimtypes.BaseVirtualDevice {
+							GinkgoHelper()
+							devList, err := vcVM.Device(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+							Expect(l).To(HaveLen(1))
+							return l[0]
+						}
+
+						// A real NSX provider allocates a new port, with a new MAC
+						// address, on the new network, but the fakes pin the
+						// same MAC address for an interface on every network.
+						// Pin another one, as a real re-point would.
+						const repointedMAC = "01-23-45-67-8a-00"
+
+						repointWhenReady := func() {
+							GinkgoHelper()
+							useNetwork(networkName1)
+							Expect(pkgerr.IsRequeueError(onePass())).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[0], 1)
+
+							switch np.(type) {
+							case nsxtNetworkProvider:
+								cr := &ncpv1alpha1.VirtualNetworkInterface{}
+								Expect(ctx.Client.Get(ctx, client.ObjectKey{
+									Namespace: vm.Namespace,
+									Name:      network.NCPCRName(vm.Name, networkName1, interfaceName0, false),
+								}, cr)).To(Succeed())
+								cr.Status.MacAddress = repointedMAC
+								Expect(ctx.Client.Status().Update(ctx, cr)).To(Succeed())
+							case vpcNetworkProvider:
+								cr := &vpcv1alpha1.SubnetPort{}
+								Expect(ctx.Client.Get(ctx, client.ObjectKey{
+									Namespace: vm.Namespace,
+									Name:      network.VPCCRName(vm.Name, networkName1, interfaceName0),
+								}, cr)).To(Succeed())
+								cr.Status.NetworkInterfaceConfig.MACAddress = repointedMAC
+								Expect(ctx.Client.Status().Update(ctx, cr)).To(Succeed())
+							}
+						}
+
+						// expectRepointedCard checks that dev is attached to
+						// the new network.
+						expectRepointedCard := func(dev vimtypes.BaseVirtualDevice) {
+							GinkgoHelper()
+							iface := vm.Spec.Network.Interfaces[0]
+							if _, ok := np.(vdsNetworkProvider); ok {
+								np.assertEthernetCard(ctx, dev, iface, 1)
+								return
+							}
+							ethCard := dev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
+							backing, ok := ethCard.Backing.(*vimtypes.VirtualEthernetCardDistributedVirtualPortBackingInfo)
+							Expect(ok).To(BeTrue())
+							Expect(backing.Port.PortgroupKey).To(Equal(ctx.GetNetwork(1).Backing.Reference().Value))
+							Expect(ethCard.MacAddress).To(Equal(repointedMAC))
+							Expect(ethCard.ExternalId).To(Equal(extID(networkName1, interfaceName0)))
+						}
+
+						It("Spec 021 T033: replaces the adapter at its unit number while the VM runs", func() {
+							vcVM := createVM(vmopv1.VirtualMachinePowerStateOn)
+							oldCR := getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)
+							Expect(oldCR).ToNot(BeNil())
+
+							// A field no network reconciler owns survives an
+							// Edit but not a Remove+Add.
+							dev := card(vcVM)
+							oldUnit := dev.GetVirtualDevice().UnitNumber
+							Expect(oldUnit).ToNot(BeNil())
+							dev.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard().WakeOnLanEnabled = ptr.To(true)
+							Expect(vcVM.EditDevice(ctx, dev)).To(Succeed())
+
+							repointWhenReady()
+
+							By("the pass that submits the replacement keeps the VM running and the old resource", func() {
+								Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
+								Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+								Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).
+									To(HaveField("ObjectMeta.UID", oldCR.GetUID()))
+							})
+
+							By("the next pass observes the new adapter and retires the old resource", func() {
+								Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+								Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+
+								after := card(vcVM)
+								ethCard := after.(vimtypes.BaseVirtualEthernetCard).GetVirtualEthernetCard()
+								Expect(ethCard.WakeOnLanEnabled == nil || !*ethCard.WakeOnLanEnabled).To(BeTrue(),
+									"the adapter was edited in place rather than replaced")
+								Expect(after.GetVirtualDevice().UnitNumber).To(Equal(oldUnit))
+								expectRepointedCard(after)
+								np.assertNetworkInterfacesDNE(ctx, vm, networkName0, interfaceName0)
+
+								Expect(vm.Status.Network).ToNot(BeNil())
+								Expect(vm.Status.Network.Interfaces).ToNot(BeEmpty())
+								s := vm.Status.Network.Interfaces[0]
+								Expect(s.Name).To(Equal(interfaceName0))
+								Expect(conditions.Conditions(s.Conditions).
+									IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).To(BeTrue())
+							})
+						})
+
+						// Research R5: a host-side rejection of a live
+						// Remove+Add can still remove the old card. The next
+						// pass observes the hardware again rather than
+						// assuming the old card survived, and adds the card.
+						It("Spec 021 T033: converges after a failed live replacement that removed the old card", func() {
+							vcVM := createVM(vmopv1.VirtualMachinePowerStateOn)
+							oldCR := getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)
+							Expect(oldCR).ToNot(BeNil())
+
+							repointWhenReady()
+
+							var nicChanges int
+							ctx.SimulatorContext().Map.Handler = func(
+								_ *simulator.Context,
+								m *simulator.Method) (mo.Reference, vimtypes.BaseMethodFault) {
+
+								req, ok := m.Body.(*vimtypes.ReconfigVM_Task)
+								if !ok {
+									return nil, nil
+								}
+								for i, c := range req.Spec.DeviceChange {
+									if _, ok := c.GetVirtualDeviceConfigSpec().Device.(vimtypes.BaseVirtualEthernetCard); ok {
+										nicChanges++
+										return nil, &vimtypes.InvalidDeviceSpec{DeviceIndex: int32(i)}
+									}
+								}
+								return nil, nil
+							}
+
+							err := onePass()
+							Expect(err).To(HaveOccurred())
+							Expect(pkgerr.IsNoRequeueError(err)).To(BeFalse(), "err: %v", err)
+							Expect(nicChanges).To(BeNumerically(">", 0))
+
+							// The failed pass submitted a change, so it
+							// retires nothing.
+							Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).
+								To(HaveField("ObjectMeta.UID", oldCR.GetUID()))
+
+							// The host removes the old card after the fault.
+							ctx.SimulatorContext().Map.Handler = nil
+							Expect(vcVM.RemoveDevice(ctx, false, card(vcVM))).To(Succeed())
+
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+							expectRepointedCard(card(vcVM))
+							np.assertNetworkInterfacesDNE(ctx, vm, networkName0, interfaceName0)
+						})
+					})
+
 					It("does not retire anything on a pass that submits network device changes", func() {
 						createVM(vmopv1.VirtualMachinePowerStateOff)
 
@@ -2957,4 +3126,27 @@ func cleanupFailedEvents(all []string) []string {
 		}
 	}
 	return out
+}
+
+// hotPlugEligibility is the live-change Eligibility of a vcsim VM whose guest
+// supports PCI hot plug and whose VMXNET3 cards can be hot-added and
+// hot-removed, which vcsim's own configuration option does not describe.
+func hotPlugEligibility() network.Eligibility {
+	const guestID = "otherLinuxGuest"
+	return network.NewEligibility(&vimtypes.VirtualMachineConfigOption{
+		GuestOSDescriptor: []vimtypes.GuestOsDescriptor{
+			{Id: guestID, SupportsHotPlugPCI: true},
+		},
+		HardwareOptions: vimtypes.VirtualHardwareOption{
+			VirtualDeviceOption: []vimtypes.BaseVirtualDeviceOption{
+				&vimtypes.VirtualEthernetCardOption{
+					VirtualDeviceOption: vimtypes.VirtualDeviceOption{
+						Type:               "VirtualVmxnet3",
+						PlugAndPlay:        true,
+						HotRemoveSupported: true,
+					},
+				},
+			},
+		},
+	}, guestID)
 }

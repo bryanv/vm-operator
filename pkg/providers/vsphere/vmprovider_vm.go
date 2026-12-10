@@ -1572,6 +1572,9 @@ func (vs *vSphereVMProvider) observeNetwork(
 	st.SetEligibilityResolver(func() network.Eligibility {
 		return vs.networkEligibility(vmCtx, vcVM)
 	})
+	if fn, ok := network.EligibilityOverrideFromContext(vmCtx); ok {
+		st.SetEligibilityResolver(fn)
+	}
 
 	st.Observed = network.Observe(vmCtx, network.ObserveInput{
 		Client: vs.k8sClient,

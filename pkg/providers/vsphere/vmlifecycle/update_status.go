@@ -1424,6 +1424,12 @@ const (
 	// NetworkInterfaceObservationUnavailableReason is the reason used when the
 	// VM's network interfaces and virtual hardware were not observed.
 	NetworkInterfaceObservationUnavailableReason = "ObservationUnavailable"
+
+	// NetworkInterfaceConnectionFailedReason is the reason used when the
+	// adapter of a running VM reports an unrecoverable connection error, e.g.
+	// a card hot-added to a backing the host cannot connect it to (research
+	// R5).
+	NetworkInterfaceConnectionFailedReason = "ConnectionFailed"
 )
 
 // specFirstOptions holds the inputs of the spec-first interface status
@@ -1826,7 +1832,7 @@ func buildSpecFirstInterfaceStatuses(
 		}
 
 		provider := providerReadyCondition(iface)
-		hardware := hardwareReadyCondition(iface, a, ok)
+		hardware := hardwareReadyCondition(iface, a, ok, reports.poweredOn)
 		if action, ok := interfaceAction(opts.actions, iface.Spec.Name); ok {
 			hardware = powerOffRequiredCondition(hardware, action, nextPowerOffStep(vm))
 		}
@@ -2014,10 +2020,16 @@ func providerReadyCondition(iface network.InterfaceState) *metav1.Condition {
 // describes only what observation established, using the same predicates as
 // the network readiness of the pass: an adapter whose attachment cannot be
 // compared with a Ready target is retained, as the planner retains it.
+//
+// It is also False while the VM is powered on and the adapter reports an
+// unrecoverable connection error, because a successful reconfigure does not
+// prove a working card (research R5). This is reported only: the planner
+// does not replace such an adapter, and network readiness does not wait for
+// it, so a card the host cannot connect causes no reconfigure loop.
 func hardwareReadyCondition(
 	iface network.InterfaceState,
 	a network.ObservedAdapter,
-	claimed bool) *metav1.Condition {
+	claimed, poweredOn bool) *metav1.Condition {
 
 	const t = vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady
 
@@ -2050,6 +2062,11 @@ func hardwareReadyCondition(
 		return conditions.FalseCondition(t, network.ReadinessReasonMACMismatch,
 			"Adapter %d has MAC address %s instead of %s",
 			a.Key, a.MAC, iface.Provider.Target.MAC.Pinned)
+	case poweredOn && a.Connect.Present &&
+		a.Connect.Status == string(vimtypes.VirtualDeviceConnectInfoStatusUnrecoverableError):
+		return conditions.FalseCondition(t, NetworkInterfaceConnectionFailedReason,
+			"Adapter %d reports an unrecoverable connection error; check that"+
+				" its network is available on the VM's host", a.Key)
 	case iface.AttachmentChange == network.AttachmentChangeUnchanged, providerReady:
 		return conditions.TrueCondition(t)
 	}

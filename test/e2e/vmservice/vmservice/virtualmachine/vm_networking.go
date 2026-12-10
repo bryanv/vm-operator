@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -953,11 +954,12 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report a status entry for its pending network interface", vmName)
 		})
 
-		// Spec 021 T025: until live changes are enabled (T031/T033), adding
-		// or removing an interface of a running VM waits for power-off, and
-		// status says so on the interface, on the removed adapter, and in
-		// the VM's network resource cleanup condition.
-		It("Should report network changes that wait for the VM to be powered off", Label("experimental"), func() {
+		// Spec 021 T033: with network hot plug, adding or removing an
+		// interface of a running VM whose guest supports PCI hot plug is
+		// applied live, without a power cycle, and leaves the other
+		// adapter's identity unchanged. Status reports the removed adapter
+		// only until it is gone (T025).
+		It("Should add and remove a network interface of a running VM without a power cycle", Label("experimental"), func() {
 			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
 			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.NetworkHotPlugCapabilityName)
 
@@ -978,8 +980,30 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vmToCreate, false)
 			vmoperator.WaitForVirtualMachineToExist(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
 			vmoperator.WaitForVirtualMachinePowerState(ctx, config, svClusterClient, input.WCPNamespaceName, vmName, vmopv1.VirtualMachinePowerStateOn)
+			vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
 
 			key := ctrlclient.ObjectKey{Name: vmName, Namespace: input.WCPNamespaceName}
+			vmMoRef := types.ManagedObjectReference{
+				Type:  "VirtualMachine",
+				Value: vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, input.WCPNamespaceName, vmName),
+			}
+			propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
+			bootTime := runningVMBootTime(ctx, propCollector, vmMoRef)
+
+			var (
+				firstName string
+				firstKey  int32
+				firstMAC  string
+			)
+			Eventually(func(g Gomega) {
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.Network).ToNot(BeNil())
+				g.Expect(vm.Status.Network.Interfaces).To(HaveLen(1))
+				s := vm.Status.Network.Interfaces[0]
+				g.Expect(s.Hardware).ToNot(BeNil())
+				firstName, firstKey, firstMAC = s.Name, s.DeviceKey, s.Hardware.MACAddress
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report its network interface", vmName)
 
 			By("Add a second network interface on the same network while the VM is running")
 			Eventually(func(g Gomega) {
@@ -996,7 +1020,7 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 				}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
 			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out adding a network interface to VirtualMachine %s", vmName)
 
-			By("The added interface reports that it waits for power-off")
+			By("The interface is added live and is Ready")
 			Eventually(func(g Gomega) {
 				vm := &vmopv1.VirtualMachine{}
 				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
@@ -1004,31 +1028,34 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 				g.Expect(vm.Status.Network).ToNot(BeNil())
 				s := networkInterfaceStatus(vm, addedInterfaceName)
 				g.Expect(s).ToNot(BeNil())
-				c := meta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
-				g.Expect(c).ToNot(BeNil())
-				g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-				g.Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
-				c = meta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionReady)
-				g.Expect(c).ToNot(BeNil())
-				g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report that its added interface waits for power-off", vmName)
-
-			By("Power cycle the VM so the interface is added")
-			vmoperator.PowerOffVirtualMachineAndWait(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
-			vmoperator.PowerOnVirtualMachineAndWait(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
-
-			By("The added interface is Ready")
-			Eventually(func(g Gomega) {
-				vm := &vmopv1.VirtualMachine{}
-				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
-				g.Expect(vm.Status.Network).ToNot(BeNil())
-				s := networkInterfaceStatus(vm, addedInterfaceName)
-				g.Expect(s).ToNot(BeNil())
 				g.Expect(s.Hardware).ToNot(BeNil())
+				g.Expect(s.Hardware.Connected).To(HaveValue(BeTrue()))
 				c := meta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionReady)
 				g.Expect(c).ToNot(BeNil())
 				g.Expect(c.Status).To(Equal(metav1.ConditionTrue))
+				expectInterfaceUnchanged(g, vm, firstName, firstKey, firstMAC)
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s added interface is not Ready", vmName)
+			Expect(runningVMBootTime(ctx, propCollector, vmMoRef)).To(Equal(bootTime), "the VM was power-cycled")
+
+			By("Repeated reconciliation changes nothing")
+			var addedKey int32
+			Eventually(func(g Gomega) {
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				s := networkInterfaceStatus(vm, addedInterfaceName)
+				g.Expect(s).ToNot(BeNil())
+				addedKey = s.DeviceKey
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed())
+			Consistently(func(g Gomega) {
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.Network).ToNot(BeNil())
+				g.Expect(vm.Status.Network.Interfaces).To(HaveLen(2))
+				s := networkInterfaceStatus(vm, addedInterfaceName)
+				g.Expect(s).ToNot(BeNil())
+				g.Expect(s.DeviceKey).To(Equal(addedKey))
+				expectInterfaceUnchanged(g, vm, firstName, firstKey, firstMAC)
+			}, config.GetIntervals("default", "consistent-virtual-machine-condition")...).Should(Succeed(), "VirtualMachine %s network interfaces changed again", vmName)
 
 			By("Remove the added interface while the VM is running")
 			Eventually(func(g Gomega) {
@@ -1041,43 +1068,24 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 				}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
 			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out removing a network interface from VirtualMachine %s", vmName)
 
-			By("The removed adapter and its provider resource are reported as waiting for power-off")
+			By("The adapter is removed live and its status entry and the cleanup condition are gone")
 			Eventually(func(g Gomega) {
+				var vmMO mo.VirtualMachine
+				g.Expect(propCollector.RetrieveOne(ctx, vmMoRef, []string{"config.hardware.device"}, &vmMO)).To(Succeed())
+				ethCards := object.VirtualDeviceList(vmMO.Config.Hardware.Device).SelectByType((*types.VirtualEthernetCard)(nil))
+				g.Expect(ethCards).To(HaveLen(1), "VM should have one EthernetCard configured")
+
 				vm := &vmopv1.VirtualMachine{}
 				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
-				g.Expect(vm.Status.Network).ToNot(BeNil())
-
-				var retiring *vmopv1.VirtualMachineNetworkInterfaceStatus
-				for i := range vm.Status.Network.Interfaces {
-					if s := &vm.Status.Network.Interfaces[i]; s.Name == "" && len(s.Conditions) > 0 {
-						retiring = s
-					}
-				}
-				g.Expect(retiring).ToNot(BeNil(), "no status entry for the removed adapter")
-				c := meta.FindStatusCondition(retiring.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
-				g.Expect(c).ToNot(BeNil())
-				g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-				g.Expect(c.Reason).To(Equal(vmopv1.VirtualMachinePowerOffRequiredReason))
-
-				c = meta.FindStatusCondition(vm.Status.Conditions, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)
-				g.Expect(c).ToNot(BeNil())
-				g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report its removed adapter", vmName)
-
-			By("Power cycle the VM so the adapter is removed")
-			vmoperator.PowerOffVirtualMachineAndWait(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
-			vmoperator.PowerOnVirtualMachineAndWait(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
-
-			By("The removed adapter's entry and the cleanup condition are gone")
-			Eventually(func(g Gomega) {
-				vm := &vmopv1.VirtualMachine{}
-				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.PowerState).To(Equal(vmopv1.VirtualMachinePowerStateOn))
 				g.Expect(vm.Status.Network).ToNot(BeNil())
 				for _, s := range vm.Status.Network.Interfaces {
 					g.Expect(s.Name).ToNot(BeEmpty(), "unexpected status entry for an unowned adapter %d", s.DeviceKey)
 				}
 				g.Expect(meta.FindStatusCondition(vm.Status.Conditions, vmopv1.VirtualMachineConditionNetworkResourcesCleanedUp)).To(BeNil())
-			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s still reports its removed adapter", vmName)
+				expectInterfaceUnchanged(g, vm, firstName, firstKey, firstMAC)
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s still has its removed adapter", vmName)
+			Expect(runningVMBootTime(ctx, propCollector, vmMoRef)).To(Equal(bootTime), "the VM was power-cycled")
 		})
 
 		// Spec 021 T029: for an attachment change applied while the VM is
@@ -1132,7 +1140,7 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			var (
 				interfaceName string
 				oldIP4        string
-				oldDeviceKey  int32
+				oldMAC        string
 				oldUnit       *int32
 				oldResources  map[string]k8stypes.UID
 			)
@@ -1149,7 +1157,8 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(BeEmpty())
 				interfaceName = s.Name
 				oldIP4 = vm.Status.Network.PrimaryIP4
-				oldDeviceKey = s.DeviceKey
+				g.Expect(s.Hardware).ToNot(BeNil())
+				oldMAC = s.Hardware.MACAddress
 				oldUnit = s.UnitNumber
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report guest data for its interface", vmName)
 
@@ -1206,11 +1215,150 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 
 				// The attachment change is a replacement: the guest sees a
 				// new adapter at the same unit number.
-				g.Expect(s.DeviceKey).ToNot(Equal(oldDeviceKey), "the adapter was not replaced")
+				// vSphere reuses the device key of a same-unit
+				// replacement, but the new SubnetPort brings a new MAC
+				// address.
+				g.Expect(s.Hardware).ToNot(BeNil())
+				g.Expect(s.Hardware.MACAddress).ToNot(Equal(oldMAC), "the adapter was not replaced")
 				if oldUnit != nil {
 					g.Expect(s.UnitNumber).To(Equal(oldUnit), "the replacement is at a different unit number")
 				}
 			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report guest data for the new attachment", vmName)
+
+			By("The old network provider resource is retired")
+			Eventually(func(g Gomega) {
+				current, err := ownedNetworkProviderResources(ctx, svClusterClient, input.WCPNamespaceName, vmName)
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(current).To(HaveLen(len(oldResources)))
+				for k, uid := range oldResources {
+					g.Expect(current[k]).ToNot(Equal(uid), "old provider resource %s is still owned by the VM", k)
+				}
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s still owns its old provider resource", vmName)
+		})
+
+		// Spec 021 T033: with network hot plug, re-pointing an interface of a
+		// running VM replaces its adapter at the same unit number without a
+		// power cycle, where the guest supports PCI hot plug. The guest sees
+		// a new adapter, and status accepts only a guest report that matches
+		// it, so the old adapter's address is not attributed to it.
+		It("Should replace the adapter of a re-pointed interface of a running VM", Label("experimental"), func() {
+			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
+			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.NetworkHotPlugCapabilityName)
+			if !vmoperator.IsNetworkNsxtVPC(ctx, svClusterClient, config) {
+				Skip("Test requires VPC networking environment to create SubnetSet")
+			}
+
+			const subnetSetName = "live-subnetset"
+
+			By("Creating custom SubnetSet")
+			Eventually(func(g Gomega) {
+				subnetSet, err := manifestbuilders.DHCPSubnetOrSubnetSet(manifestbuilders.SubnetOrSubnetSet{
+					Kind:      utils.SubnetSetKind,
+					Name:      subnetSetName,
+					Namespace: input.WCPNamespaceName,
+				}, true)
+				g.Expect(err).NotTo(HaveOccurred(), "failed to build SubnetSet")
+				g.Expect(svClusterClient.Create(ctx, subnetSet)).To(Succeed(), "failed to create SubnetSet %s", subnetSetName)
+			}, config.GetIntervals("default", "wait-subnet-creation")...).Should(Succeed(), "Timed out in creating SubnetSet")
+			vmservice.VerifySubnetOrSubnetSetCreation(ctx, config, svClusterClient, input.WCPNamespaceName, subnetSetName, utils.SubnetSetKind)
+
+			DeferCleanup(func() {
+				vmoperator.DeleteSubnetOrSubnetSet(ctx, config, svClusterClient, input.WCPNamespaceName, subnetSetName, utils.SubnetSetKind)
+				vmoperator.WaitForSubnetOrSubnetSetToBeDeleted(ctx, config, svClusterClient, input.WCPNamespaceName, subnetSetName, utils.SubnetSetKind)
+			})
+
+			vmToCreate := &vmopv1a2.VirtualMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: input.WCPNamespaceName,
+					Name:      vmName,
+				},
+				Spec: vmopv1a2.VirtualMachineSpec{
+					ImageName:    linuxVMIName,
+					ClassName:    clusterResources.VMClassName,
+					StorageClass: clusterResources.StorageClassName,
+					PowerState:   vmopv1a2.VirtualMachinePowerStateOn,
+				},
+			}
+			vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vmToCreate, false)
+			vmoperator.WaitForVirtualMachineToExist(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
+			vmoperator.WaitForVirtualMachinePowerState(ctx, config, svClusterClient, input.WCPNamespaceName, vmName, vmopv1.VirtualMachinePowerStateOn)
+			vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
+
+			key := ctrlclient.ObjectKey{Name: vmName, Namespace: input.WCPNamespaceName}
+			vmMoRef := types.ManagedObjectReference{
+				Type:  "VirtualMachine",
+				Value: vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, input.WCPNamespaceName, vmName),
+			}
+			propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
+			bootTime := runningVMBootTime(ctx, propCollector, vmMoRef)
+
+			var (
+				interfaceName string
+				oldIP4        string
+				oldMAC        string
+				oldUnit       *int32
+				oldResources  map[string]k8stypes.UID
+			)
+
+			By("The interface has accepted guest data and the VM has a primary IP")
+			Eventually(func(g Gomega) {
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.Network).ToNot(BeNil())
+				g.Expect(vm.Status.Network.Interfaces).To(HaveLen(1))
+				s := vm.Status.Network.Interfaces[0]
+				g.Expect(interfaceGuestInfoValid(&s)).To(Equal(metav1.ConditionTrue))
+				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(BeEmpty())
+				interfaceName = s.Name
+				oldIP4 = vm.Status.Network.PrimaryIP4
+				g.Expect(s.Hardware).ToNot(BeNil())
+				oldMAC = s.Hardware.MACAddress
+				oldUnit = s.UnitNumber
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report guest data for its interface", vmName)
+
+			var err error
+			oldResources, err = ownedNetworkProviderResources(ctx, svClusterClient, input.WCPNamespaceName, vmName)
+			Expect(err).ToNot(HaveOccurred(), "failed to list the network provider resources of VirtualMachine %s", vmName)
+			Expect(oldResources).ToNot(BeEmpty())
+
+			By("Move the interface to the custom SubnetSet while the VM is running")
+			Eventually(func(g Gomega) {
+				g.Expect(vmoperator.PatchVirtualMachine(ctx, svClusterClient, input.WCPNamespaceName, vmName, func(vm *vmopv1.VirtualMachine) error {
+					if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) != 1 || vm.Spec.Network.Interfaces[0].Network == nil {
+						return fmt.Errorf("expected one network interface with a network, got %+v", vm.Spec.Network)
+					}
+					vm.Spec.Network.Interfaces[0].Network.Name = subnetSetName
+					vm.Spec.Network.Interfaces[0].Network.Kind = utils.SubnetSetKind
+					vm.Spec.Network.Interfaces[0].Network.APIVersion = "crd.nsx.vmware.com/v1alpha1"
+					return nil
+				}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
+			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out moving the interface of VirtualMachine %s", vmName)
+
+			By("The adapter is replaced live at the same unit number and the guest report for it is accepted")
+			Eventually(func(g Gomega) {
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.PowerState).To(Equal(vmopv1.VirtualMachinePowerStateOn))
+				g.Expect(vm.Status.Network).ToNot(BeNil())
+				s := networkInterfaceStatus(vm, interfaceName)
+				g.Expect(s).ToNot(BeNil())
+				// vSphere reuses the device key of a same-unit
+				// replacement, but the new SubnetPort brings a new MAC
+				// address.
+				g.Expect(s.Hardware).ToNot(BeNil())
+				g.Expect(s.Hardware.MACAddress).ToNot(Equal(oldMAC), "the adapter was not replaced")
+				if oldUnit != nil {
+					g.Expect(s.UnitNumber).To(Equal(oldUnit), "the replacement is at a different unit number")
+				}
+				g.Expect(interfaceGuestInfoValid(s)).To(Equal(metav1.ConditionTrue))
+				g.Expect(s.Hardware).ToNot(BeNil())
+				g.Expect(s.IP).ToNot(BeNil())
+				g.Expect(strings.EqualFold(s.IP.MACAddr, s.Hardware.MACAddress)).To(BeTrue(),
+					"guest MAC %q is not the adapter MAC %q", s.IP.MACAddr, s.Hardware.MACAddress)
+				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(BeEmpty())
+				g.Expect(vm.Status.Network.PrimaryIP4).ToNot(Equal(oldIP4))
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s does not report the replaced adapter", vmName)
+			Expect(runningVMBootTime(ctx, propCollector, vmMoRef)).To(Equal(bootTime), "the VM was power-cycled")
 
 			By("The old network provider resource is retired")
 			Eventually(func(g Gomega) {
@@ -1291,4 +1439,35 @@ func ownedNetworkProviderResources(
 		}
 	}
 	return out, nil
+}
+
+// runningVMBootTime returns the boot time of a running vSphere VM. A VM that
+// keeps its boot time was not power-cycled.
+func runningVMBootTime(
+	ctx context.Context,
+	pc *property.Collector,
+	ref types.ManagedObjectReference) time.Time {
+
+	GinkgoHelper()
+
+	var vmMO mo.VirtualMachine
+	Expect(pc.RetrieveOne(ctx, ref, []string{"runtime.bootTime"}, &vmMO)).To(Succeed(), "failed to get the boot time of VM %s", ref.Value)
+	Expect(vmMO.Runtime.BootTime).ToNot(BeNil(), "VM %s has no boot time", ref.Value)
+	return *vmMO.Runtime.BootTime
+}
+
+// expectInterfaceUnchanged checks that the named network interface still
+// reports the given adapter and MAC address.
+func expectInterfaceUnchanged(
+	g Gomega,
+	vm *vmopv1.VirtualMachine,
+	name string,
+	deviceKey int32,
+	mac string) {
+
+	s := networkInterfaceStatus(vm, name)
+	g.Expect(s).ToNot(BeNil(), "no status entry for network interface %s", name)
+	g.Expect(s.DeviceKey).To(Equal(deviceKey), "network interface %s has another adapter", name)
+	g.Expect(s.Hardware).ToNot(BeNil())
+	g.Expect(s.Hardware.MACAddress).To(Equal(mac), "network interface %s has another MAC address", name)
 }

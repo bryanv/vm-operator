@@ -940,6 +940,7 @@ func observeAdapter(dev vimtypes.BaseVirtualDevice) (ObservedAdapter, bool) {
 			Connected:         c.Connected,
 			StartConnected:    c.StartConnected,
 			AllowGuestControl: c.AllowGuestControl,
+			Status:            c.Status,
 		}
 	}
 

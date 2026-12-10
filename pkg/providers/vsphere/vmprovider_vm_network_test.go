@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/mo"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 
@@ -1695,6 +1696,145 @@ func vmNetworkTests() {
 							Expect(pendingConds.IsFalse(vmopv1.VirtualMachineNetworkInterfaceConditionReady)).To(BeTrue())
 							Expect(pendingConds.Get(vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)).ToNot(BeNil())
 							Expect(pendingConds.IsUnknown(vmopv1.VirtualMachineNetworkInterfaceConditionGuestInfoValid)).To(BeTrue())
+						})
+					})
+
+					// Spec 021 T027: a failed reconfigure whose fault names a
+					// network device change is shown on that interface's
+					// status entry, and a failed reconfigure does not block a
+					// requested power-off, after which the deferred network
+					// change converges.
+					Context("Spec 021 T027: device faults and shutdown priority", func() {
+						var reconfigures, nicChanges int
+
+						BeforeEach(func() {
+							reconfigures, nicChanges = 0, 0
+							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+								p.InterfaceStatus = true
+							})
+						})
+
+						AfterEach(func() {
+							ctx.SimulatorContext().Map.Handler = nil
+						})
+
+						// failReconfigure makes every ReconfigVM_Task fail. When
+						// the request changes an ethernet card, the fault is an
+						// InvalidDeviceSpec that names the first one, the shape
+						// research R5 recorded for a rejected live Remove+Add.
+						failReconfigure := func() {
+							ctx.SimulatorContext().Map.Handler = func(
+								_ *simulator.Context,
+								m *simulator.Method) (mo.Reference, vimtypes.BaseMethodFault) {
+
+								req, ok := m.Body.(*vimtypes.ReconfigVM_Task)
+								if !ok {
+									return nil, nil
+								}
+								reconfigures++
+								index := -1
+								for i, c := range req.Spec.DeviceChange {
+									if _, ok := c.GetVirtualDeviceConfigSpec().Device.(vimtypes.BaseVirtualEthernetCard); ok {
+										nicChanges++
+										if index < 0 {
+											index = i
+										}
+									}
+								}
+								if index < 0 {
+									return nil, &vimtypes.GenericVmConfigFault{}
+								}
+								return nil, &vimtypes.InvalidDeviceSpec{DeviceIndex: int32(index)}
+							}
+						}
+
+						interfaceStatus := func(name string) vmopv1.VirtualMachineNetworkInterfaceStatus {
+							GinkgoHelper()
+							Expect(vm.Status.Network).ToNot(BeNil())
+							for _, i := range vm.Status.Network.Interfaces {
+								if i.Name == name {
+									return i
+								}
+							}
+							Fail("no status entry for " + name)
+							return vmopv1.VirtualMachineNetworkInterfaceStatus{}
+						}
+
+						ethernetCards := func(vcVM *object.VirtualMachine) int {
+							GinkgoHelper()
+							devList, err := vcVM.Device(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							return len(devList.SelectByType(&vimtypes.VirtualEthernetCard{}))
+						}
+
+						It("Spec 021 T027: shows a failed Add on the interface's status entry until it succeeds", func() {
+							vcVM := createPoweredOnVM()
+							vm.Spec.PowerState = vmopv1.VirtualMachinePowerStateOff
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOff))
+
+							addPendingInterface()
+							Expect(pkgerr.IsRequeueError(createOrUpdateVM(ctx, vmProvider, vm))).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[1], 1)
+
+							failReconfigure()
+							err := createOrUpdateVM(ctx, vmProvider, vm)
+							Expect(err).To(HaveOccurred())
+							Expect(pkgerr.IsNoRequeueError(err)).To(BeFalse(), "err: %v", err)
+							Expect(nicChanges).To(BeNumerically(">", 0))
+							Expect(ethernetCards(vcVM)).To(Equal(1))
+
+							failed := conditions.Conditions(interfaceStatus(interfaceName1).Conditions)
+							for _, t := range []string{
+								vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+							} {
+								c := failed.Get(t)
+								Expect(c).ToNot(BeNil(), t)
+								Expect(c.Status).To(Equal(metav1.ConditionFalse), t)
+								Expect(c.Reason).To(Equal(network.PlanReasonDeviceChangeFailed), t)
+								Expect(c.Message).To(ContainSubstring(fmt.Sprintf(
+									"Add an adapter for network interface %q failed: ", interfaceName1)), t)
+							}
+							// The interface whose adapter is unchanged is not
+							// affected.
+							Expect(conditions.Conditions(interfaceStatus(interfaceName0).Conditions).
+								IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionReady)).To(BeTrue())
+
+							ctx.SimulatorContext().Map.Handler = nil
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							Expect(ethernetCards(vcVM)).To(Equal(2))
+							Expect(conditions.Conditions(interfaceStatus(interfaceName1).Conditions).
+								IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionReady)).To(BeTrue())
+						})
+
+						It("Spec 021 T027: powers off despite a failed reconfigure, then applies the deferred Add", func() {
+							vcVM := createPoweredOnVM()
+
+							addPendingInterface()
+							Expect(pkgerr.IsRequeueError(createOrUpdateVM(ctx, vmProvider, vm))).To(BeTrue())
+							np.simulateInterfaceReconcile(ctx, vm, vm.Spec.Network.Interfaces[1], 1)
+
+							// A change the running VM reconfigures, so the
+							// pass submits a reconfigure that fails.
+							vm.Spec.Advanced = &vmopv1.VirtualMachineAdvancedSpec{
+								ChangeBlockTracking: ptr.To(true),
+							}
+							vm.Spec.PowerState = vmopv1.VirtualMachinePowerStateOff
+
+							failReconfigure()
+							err := createOrUpdateVM(ctx, vmProvider, vm)
+							Expect(err).To(HaveOccurred())
+							Expect(reconfigures).To(BeNumerically(">", 0))
+							Expect(nicChanges).To(BeZero())
+							Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOff))
+							Expect(ethernetCards(vcVM)).To(Equal(1))
+
+							ctx.SimulatorContext().Map.Handler = nil
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							Expect(ethernetCards(vcVM)).To(Equal(2))
+							Expect(conditions.Conditions(interfaceStatus(interfaceName1).Conditions).
+								IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionReady)).To(BeTrue())
 						})
 					})
 

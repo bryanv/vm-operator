@@ -2176,6 +2176,63 @@ func powerOffRequiredCondition(
 		"%s. %s", capitalize(action.Message), advice)
 }
 
+// MarkNetworkInterfaceDeviceFaults sets HardwareReady, and Ready for a
+// desired interface, to False with network.PlanReasonDeviceChangeFailed on
+// the status entry of each fault's interface, or, for an adapter that no
+// desired interface owns, on the unnamed entry of that adapter. It runs after
+// a failed reconfigure, so it overlays the entries built from the
+// observation of the same pass. An entry that is not found is skipped.
+//
+// The next pass rebuilds the entries from a fresh observation and submits
+// the change again, so the fault is shown only while the change keeps
+// failing. It is used only with network.Policy.InterfaceStatus.
+func MarkNetworkInterfaceDeviceFaults(
+	vm *vmopv1.VirtualMachine,
+	faults []network.DeviceFault) {
+
+	if vm.Status.Network == nil {
+		return
+	}
+
+	for _, f := range faults {
+		for i := range vm.Status.Network.Interfaces {
+			s := &vm.Status.Network.Interfaces[i]
+			if f.Interface != "" {
+				if s.Name != f.Interface {
+					continue
+				}
+			} else if s.Name != "" || s.DeviceKey != f.Adapter {
+				continue
+			}
+
+			msg := fmt.Sprintf("%s. VM Operator retries the change on the next"+
+				" reconcile; correct its cause or revert it in the spec",
+				capitalize(f.Message))
+
+			cur := conditions.Conditions(s.Conditions)
+			desired := []*metav1.Condition{conditions.FalseCondition(
+				vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+				network.PlanReasonDeviceChangeFailed, "%s", msg)}
+			if cur.Get(vmopv1.VirtualMachineNetworkInterfaceConditionReady) != nil {
+				desired = append(desired, conditions.FalseCondition(
+					vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+					network.PlanReasonDeviceChangeFailed, "%s", msg))
+			}
+			for _, c := range desired {
+				if p := cur.Get(c.Type); p != nil {
+					c.ObservedGeneration = p.ObservedGeneration
+					if p.Status == c.Status {
+						c.LastTransitionTime = p.LastTransitionTime
+					}
+				}
+				cur = cur.Set(c)
+			}
+			s.Conditions = cur
+			break
+		}
+	}
+}
+
 // retiringHardwareCondition returns the HardwareReady condition of an
 // adapter that no desired interface owns and that the planner removes, now
 // or once the VM is powered off. name is the interface the adapter belonged

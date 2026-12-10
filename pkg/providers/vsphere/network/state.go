@@ -55,6 +55,12 @@ type ReconcileState struct {
 	// RetireProviderResources. It is nil when retirement did not run.
 	Retirement []RetireResult
 
+	// DeviceFaults are the faults of this pass's failed reconfigure that name
+	// one of the network device changes of Plan (AttributeDeviceFaults). They
+	// describe only this pass: nothing defers the failed change on a later
+	// pass, which submits it again.
+	DeviceFaults []DeviceFault
+
 	// resolveEligibility resolves the live-change Eligibility of the VM. It
 	// is nil when the state was allocated without one, e.g. when the session
 	// is driven directly, in which case every live change is unsupported.

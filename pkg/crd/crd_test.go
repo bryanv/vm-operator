@@ -945,6 +945,14 @@ var _ = Describe("Install", func() {
 				Entry("network interface hardware", "network.interfaces.[].hardware"),
 			)
 
+			// Network hot plug honors an explicit interface type (spec 021
+			// G16), so the field is kept without VMServiceClasslessVM.
+			It("keeps the network interface type and no other Classless field", func() {
+				assertField(true, specFieldPath("network.interfaces.[].type")...)
+				assertField(false, specFieldPath("network.interfaces.[].vnumaNodeID")...)
+				assertField(false, specFieldPath("network.interfaces.[].vmxnet3")...)
+			})
+
 			DescribeTable("vm api should not have network unit number fields",
 				func(field string) {
 					assertField(false, specFieldPath(field)...)

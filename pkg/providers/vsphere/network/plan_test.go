@@ -1792,6 +1792,340 @@ var _ = Describe("Live Add and Remove", Label(testlabels.API), func() {
 		})
 	})
 
+	Context("Spec 021 T037: adapter types", func() {
+		// typeInfo has eth0 of type t claimed by identity to card at unit 7,
+		// which is already attached to eth0's network.
+		typeInfo := func(
+			card vimtypes.BaseVirtualDevice,
+			t vmopv1.VirtualMachineNetworkInterfaceType) *network.Info {
+
+			iface := readyIface("eth0", dvpgTarget(matchPGA))
+			iface.Spec.Type = t
+			info := matchInfo([]network.InterfaceState{iface}, card)
+			info.Interfaces[0].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: 4000}
+			info.Interfaces[0].AttachmentChange = network.AttachmentChangeUnchanged
+			return info
+		}
+
+		// addTypeInfo has a new eth0 of type t that no adapter is claimed for.
+		addTypeInfo := func(t vmopv1.VirtualMachineNetworkInterfaceType) *network.Info {
+			iface := readyIface("eth0", dvpgTarget(matchPGA))
+			iface.Spec.Type = t
+			info := matchInfo([]network.InterfaceState{iface})
+			info.Interfaces[0].Match = network.Match{Kind: network.MatchNone}
+			return info
+		}
+
+		typeInput := func(e network.Eligibility) network.PlanInput {
+			in := liveInput(e, "eth0")
+			in.UnitNumbers = true
+			in.Policy.ReplaceAttachments = true
+			in.Policy.AdapterTypes = true
+			return in
+		}
+
+		poweredOff := func(in network.PlanInput) network.PlanInput {
+			in.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+			return in
+		}
+
+		ethernet := func() vimtypes.VirtualEthernetCard {
+			return dvpgCard(4000, 7, matchPGA).VirtualVmxnet.VirtualEthernetCard
+		}
+		vmxnet3 := func() vimtypes.BaseVirtualDevice { return dvpgCard(4000, 7, matchPGA) }
+		e1000e := func() vimtypes.BaseVirtualDevice {
+			return &vimtypes.VirtualE1000e{VirtualEthernetCard: ethernet()}
+		}
+		e1000 := func() vimtypes.BaseVirtualDevice {
+			return &vimtypes.VirtualE1000{VirtualEthernetCard: ethernet()}
+		}
+		sriov := func() vimtypes.BaseVirtualDevice {
+			return &vimtypes.VirtualSriovEthernetCard{VirtualEthernetCard: ethernet()}
+		}
+		vrdma := func() vimtypes.BaseVirtualDevice {
+			return &vimtypes.VirtualVmxnet3Vrdma{VirtualVmxnet3: *dvpgCard(4000, 7, matchPGA)}
+		}
+
+		added := func(p *network.Plan) vimtypes.BaseVirtualDevice {
+			GinkgoHelper()
+			for _, spec := range p.DeviceChanges().Specs() {
+				s := spec.GetVirtualDeviceConfigSpec()
+				if s.Operation == vimtypes.VirtualDeviceConfigSpecOperationAdd {
+					return s.Device
+				}
+			}
+			Fail("no added device")
+			return nil
+		}
+
+		// expectTypeReplace expects one Replace of adapter 4000 with a card
+		// like expected at the unit number the removal frees.
+		expectTypeReplace := func(p *network.Plan, expected vimtypes.BaseVirtualDevice) {
+			GinkgoHelper()
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Replace"}))
+			Expect(specOps(p)).To(Equal([]string{
+				"remove:4000", fmt.Sprintf("add:%d", p.Actions[0].DeviceKey),
+			}))
+			Expect(added(p)).To(BeAssignableToTypeOf(expected))
+			Expect(added(p).GetVirtualDevice().UnitNumber).To(HaveValue(Equal(int32(7))))
+		}
+
+		expectNoChange := func(p *network.Plan) {
+			GinkgoHelper()
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=NoOp"}))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		}
+
+		e1000eRemovable := func() network.Eligibility {
+			opt := eligOption()
+			opt.HardwareOptions.VirtualDeviceOption[2] = eligDevice("VirtualE1000e", true, true)
+			return network.NewEligibility(opt, eligPhoton)
+		}
+
+		photonWithE1000 := func() network.Eligibility {
+			opt := eligOption()
+			opt.GuestOSDescriptor[0].SupportedEthernetCard = append(
+				opt.GuestOSDescriptor[0].SupportedEthernetCard, "VirtualE1000")
+			opt.HardwareOptions.VirtualDeviceOption = append(
+				opt.HardwareOptions.VirtualDeviceOption, eligDevice("VirtualE1000", true, true))
+			return network.NewEligibility(opt, eligPhoton)
+		}
+
+		It("replaces a powered-off adapter whose type differs from an explicit type", func() {
+			info := typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e)
+			p := network.BuildPlan(info, poweredOff(typeInput(photon())))
+			expectTypeReplace(p, &vimtypes.VirtualE1000e{})
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonHardwarePending))
+			Expect(p.Actions[0].Message).To(Equal(
+				"replace VirtualVmxnet3 adapter 4000 of network interface \"eth0\" with a E1000e adapter"))
+			// The guest descriptor is checked even while powered off.
+			Expect(calls).To(Equal(1))
+		})
+
+		It("replaces a numbered adapter matched by unit number at that unit number", func() {
+			iface := numbered(readyIface("eth0", dvpgTarget(matchPGA)), 7)
+			iface.Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeE1000e
+			info := matchInfo([]network.InterfaceState{iface}, vmxnet3())
+			p := matchAndPlan(ctx, info, poweredOff(typeInput(photon())))
+			Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchUnitNumber))
+			expectTypeReplace(p, &vimtypes.VirtualE1000e{})
+		})
+
+		It("ProposedActions agrees that the adapter is replaced for its type", func() {
+			actions := network.ProposedActions(
+				typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				poweredOff(typeInput(photon())))
+			Expect(actions).To(HaveLen(1))
+			Expect(actions[0].Kind).To(Equal(network.ActionReplace))
+			Expect(actions[0].Reason).To(Equal(network.PlanReasonHardwarePending))
+		})
+
+		It("is a no-op once the adapter has the requested type", func() {
+			p := network.BuildPlan(
+				typeInfo(e1000e(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				typeInput(photon()))
+			expectNoChange(p)
+			Expect(calls).To(BeZero())
+		})
+
+		It("keeps the adapter's type when the type is omitted or cleared", func() {
+			p := network.BuildPlan(typeInfo(e1000e(), ""), typeInput(photon()))
+			expectNoChange(p)
+			Expect(calls).To(BeZero())
+		})
+
+		It("replaces a running VMXNET3 adapter with an E1000e adapter, a validated pair", func() {
+			p := network.BuildPlan(
+				typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				typeInput(photon()))
+			expectTypeReplace(p, &vimtypes.VirtualE1000e{})
+		})
+
+		It("replaces a running E1000e adapter with a VMXNET3 adapter when E1000e is hot-removable", func() {
+			p := network.BuildPlan(
+				typeInfo(e1000e(), vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3),
+				typeInput(e1000eRemovable()))
+			expectTypeReplace(p, &vimtypes.VirtualVmxnet3{})
+		})
+
+		It("defers a live replacement whose source type is not hot-removable", func() {
+			// eligOption's E1000e is hot-addable but not hot-removable.
+			p := network.BuildPlan(
+				typeInfo(e1000e(), vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3),
+				typeInput(photon()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualE1000e devices cannot be hot-removed"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("defers a live replacement whose destination type is not hot-addable", func() {
+			opt := eligOption()
+			opt.HardwareOptions.VirtualDeviceOption[2] = eligDevice("VirtualE1000e", false, true)
+			p := network.BuildPlan(
+				typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				typeInput(network.NewEligibility(opt, eligPhoton)))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring("VirtualE1000e devices cannot be hot-added"))
+		})
+
+		It("defers a live replacement of a pair that is not validated, and applies it powered off", func() {
+			info := typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000)
+			p := network.BuildPlan(info, typeInput(photonWithE1000()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonPowerOffRequired))
+			Expect(p.Actions[0].Message).To(ContainSubstring(
+				"replacing a VirtualVmxnet3 adapter with a VirtualE1000 adapter is not validated"))
+
+			p = network.BuildPlan(info, poweredOff(typeInput(photonWithE1000())))
+			expectTypeReplace(p, &vimtypes.VirtualE1000{})
+		})
+
+		It("replaces a powered-off adapter of a type whose replacement is not validated live", func() {
+			p := network.BuildPlan(
+				typeInfo(e1000(), vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3),
+				poweredOff(typeInput(photon())))
+			expectTypeReplace(p, &vimtypes.VirtualVmxnet3{})
+		})
+
+		It("keeps the observed type when a powered-off attachment change replaces an E1000 adapter", func() {
+			info := typeInfo(e1000(), "")
+			info.Interfaces[0].Provider.Target = dvpgTarget(matchPGB)
+			info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+			p := network.BuildPlan(info, poweredOff(typeInput(photon())))
+			expectTypeReplace(p, &vimtypes.VirtualE1000{})
+		})
+
+		It("reports a type the guest does not support without substituting another type", func() {
+			for _, in := range []network.PlanInput{typeInput(photon()), poweredOff(typeInput(photon()))} {
+				p := network.BuildPlan(
+					typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypePCNet32), in)
+				Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+				Expect(p.Actions[0].Proposed).To(Equal(network.ActionReplace))
+				Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+				Expect(p.Actions[0].Message).To(ContainSubstring(
+					"does not support VirtualPCNet32 adapters"))
+				Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+			}
+		})
+
+		It("waits when the guest's supported types are unknown", func() {
+			p := network.BuildPlan(
+				typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				poweredOff(typeInput(network.Eligibility{})))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("accepts VMXNet3 for a VMXNET3 VRDMA adapter, as the NIC config backfill records it", func() {
+			p := network.BuildPlan(
+				typeInfo(vrdma(), vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3),
+				poweredOff(typeInput(photon())))
+			expectNoChange(p)
+		})
+
+		It("reports another explicit type for an adapter of a type it cannot replace", func() {
+			p := network.BuildPlan(
+				typeInfo(vrdma(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				poweredOff(typeInput(photon())))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+			Expect(p.Actions[0].Message).To(ContainSubstring(
+				"replacing an adapter of type VirtualVmxnet3Vrdma is not supported"))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		DescribeTable("excludes SR-IOV from type changes",
+			func(card func() vimtypes.BaseVirtualDevice, t vmopv1.VirtualMachineNetworkInterfaceType) {
+				expectNoChange(network.BuildPlan(typeInfo(card(), t), poweredOff(typeInput(photon()))))
+				Expect(calls).To(BeZero())
+			},
+			Entry("an SRIOV interface on the VMXNET3 card it falls back to", vmxnet3,
+				vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV),
+			Entry("a VMXNet3 interface on an SR-IOV card", sriov,
+				vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3),
+			Entry("an E1000e interface on an SR-IOV card", sriov,
+				vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+		)
+
+		It("leaves a type mismatch alone without AdapterTypes", func() {
+			in := poweredOff(typeInput(photon()))
+			in.Policy.AdapterTypes = false
+			expectNoChange(network.BuildPlan(
+				typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e), in))
+		})
+
+		It("replaces the adapter for its type and its attachment in one change", func() {
+			info := typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e)
+			info.Interfaces[0].Provider.Target = dvpgTarget(matchPGB)
+			info.Interfaces[0].AttachmentChange = network.AttachmentChangeReplacement
+			p := network.BuildPlan(info, poweredOff(typeInput(photon())))
+			expectTypeReplace(p, &vimtypes.VirtualE1000e{})
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonAttachmentPending))
+			Expect(added(p).GetVirtualDevice().Backing).To(Equal(pgBackings("eth0")["eth0"]))
+		})
+
+		It("keeps the adapter while the provider resource of a type change is pending", func() {
+			info := typeInfo(vmxnet3(), vmopv1.VirtualMachineNetworkInterfaceTypeE1000e)
+			info.Interfaces[0].Provider.Phase = network.ResolutionPending
+			info.Interfaces[0].Provider.Target = nil
+			p := network.BuildPlan(info, poweredOff(typeInput(photon())))
+			expectNoChange(p)
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonProviderPending))
+		})
+
+		It("adds a card of an explicit type the guest supports", func() {
+			p := network.BuildPlan(addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				poweredOff(typeInput(photon())))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			Expect(added(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+		})
+
+		It("hot-adds a card of an explicit hot-addable type", func() {
+			p := network.BuildPlan(addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypeE1000e),
+				typeInput(photon()))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			Expect(added(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+		})
+
+		It("does not add a card of an explicit type the guest does not support", func() {
+			p := network.BuildPlan(addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypePCNet32),
+				poweredOff(typeInput(photon())))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Deferred"}))
+			Expect(p.Actions[0].Proposed).To(Equal(network.ActionAdd))
+			Expect(p.Actions[0].Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+			Expect(p.DeviceChanges().Specs()).To(BeEmpty())
+		})
+
+		It("adds a VMXNET3 card for an SRIOV interface without checking the guest", func() {
+			p := network.BuildPlan(addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV),
+				poweredOff(typeInput(photon())))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			Expect(added(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+			Expect(calls).To(BeZero())
+		})
+
+		It("adds a card of the type spec.type names without AdapterTypes, as the main update path does", func() {
+			in := poweredOff(typeInput(photon()))
+			in.Policy = network.Policy{}
+			p := network.BuildPlan(addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypePCNet32), in)
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			Expect(added(p)).To(BeAssignableToTypeOf(&vimtypes.VirtualPCNet32{}))
+			Expect(calls).To(BeZero())
+		})
+
+		It("adds an SRIOV interface's card without its unit number", func() {
+			info := addTypeInfo(vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV)
+			info.Interfaces[0].Spec.UnitNumber = ptr.To[int32](9)
+			p := network.BuildPlan(info, poweredOff(typeInput(photon())))
+			Expect(actionKinds(p)).To(Equal([]string{"eth0=Add"}))
+			Expect(added(p).GetVirtualDevice().UnitNumber).To(BeNil())
+		})
+	})
+
 	Context("Eligibility calls", func() {
 		It("Spec 021 T031: is not called in steady state", func() {
 			info := matchInfo(

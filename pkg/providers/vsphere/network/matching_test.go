@@ -1581,3 +1581,30 @@ var _ = Describe("Observe matching with MoVM", Label(testlabels.API), func() {
 		Expect(info.Disposition).To(BeEmpty())
 	})
 })
+
+var _ = Describe("MatchInterfaces SR-IOV interfaces", Label(testlabels.API), func() {
+	// The stop-gap of PR 2200 (spec 008 T037): an SR-IOV card sits outside
+	// the unit-number band, so an interface of type SRIOV is unnumbered
+	// whatever its unit number.
+	It("Spec 021 T037: does not claim by unit number for an SRIOV interface", func() {
+		iface := numbered(readyIface("eth0", dvpgTarget(matchPGA)), 7)
+		iface.Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV
+		info := matchInfo([]network.InterfaceState{iface},
+			dvpgCard(4000, 7, matchPGB),
+			dvpgCard(4001, 8, matchPGA))
+		network.MatchInterfaces(matchContext(true), info)
+		Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchIdentity))
+		Expect(info.Interfaces[0].Match.AdapterKey).To(Equal(int32(4001)))
+	})
+
+	It("Spec 021 T037: claims by unit number for an interface of another type", func() {
+		iface := numbered(readyIface("eth0", dvpgTarget(matchPGA)), 7)
+		iface.Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3
+		info := matchInfo([]network.InterfaceState{iface},
+			dvpgCard(4000, 7, matchPGB),
+			dvpgCard(4001, 8, matchPGA))
+		network.MatchInterfaces(matchContext(true), info)
+		Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchUnitNumber))
+		Expect(info.Interfaces[0].Match.AdapterKey).To(Equal(int32(4000)))
+	})
+})

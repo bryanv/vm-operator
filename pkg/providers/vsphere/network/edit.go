@@ -62,8 +62,8 @@ func ReplacementCardType(observedType string) (string, bool) {
 }
 
 // BuildAdd builds a new Ethernet card for an interface: a card of the
-// requested type, VMXNET3 by default, with the target's backing and external ID, and the target's pinned MAC address
-// as a manual address or else a generated address that vSphere assigns. The
+// requested type, VMXNET3 by default, with the target's backing and external
+// ID, and the target's pinned MAC address as a manual address or else a generated address that vSphere assigns. The
 // MAC address is written as given. The card carries no key and no
 // connection information, so vSphere applies its connection defaults.
 func BuildAdd(in AddInput) (vimtypes.BaseVirtualDevice, error) {
@@ -74,8 +74,9 @@ func BuildAdd(in AddInput) (vimtypes.BaseVirtualDevice, error) {
 		return nil, fmt.Errorf("network interface %q has no Ethernet card backing", in.Interface)
 	}
 
-	// TODO(T037): With Policy.AdapterTypes, honor an explicit spec.type, add
-	// an explicit default Connectable, and fold in compatible NIC tuning.
+	// Like every fresh card before it, the card carries no NIC tuning, such
+	// as vNUMA or UPTv2, so nothing the destination type cannot take is
+	// copied (research R14).
 	cardType := in.CardType
 	if cardType == "" {
 		cardType = "vmxnet3"

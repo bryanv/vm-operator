@@ -22,6 +22,7 @@ import (
 	ncpv1alpha1 "github.com/vmware-tanzu/vm-operator/external/ncp/api/v1alpha1"
 
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
+	vmopv1util "github.com/vmware-tanzu/vm-operator/pkg/util/vmopv1"
 )
 
 // AdapterDisposition is what may happen to an observed adapter.
@@ -72,7 +73,9 @@ var adapterRecordInterface = func(_ ObservedAdapter, _ types.UID) (string, bool)
 //  1. Unit number. When VMNetworkUnitNumbers is enabled, a numbered interface
 //     claims the adapter at exactly its unit number or nothing. A numbered
 //     interface never uses any other evidence and never takes part in the
-//     positional fallback.
+//     positional fallback. An interface whose type is SRIOV is unnumbered
+//     whatever its unit number (vmopv1util.NICInterfaceUnitNumber), because
+//     SR-IOV cards sit outside the unit-number band.
 //  2. Operation record. An adapter whose record names the interface. Several
 //     such adapters make the interface Ambiguous and protect them all.
 //  3. Identity. An unnumbered interface claims the only adapter that its
@@ -255,7 +258,7 @@ func (m *matcher) claimRestored() {
 	declared := map[int32]struct{}{}
 	if m.unitNumbers {
 		for _, iface := range m.info.Interfaces {
-			if u := iface.Spec.UnitNumber; u != nil {
+			if u := vmopv1util.NICInterfaceUnitNumber(&iface.Spec, true); u != nil {
 				declared[*u] = struct{}{}
 			}
 		}
@@ -296,7 +299,7 @@ func (m *matcher) claimRestored() {
 
 		a := candidates[0]
 		if m.unitNumbers {
-			if u := iface.Spec.UnitNumber; u != nil {
+			if u := vmopv1util.NICInterfaceUnitNumber(&iface.Spec, true); u != nil {
 				if a.UnitNumber == nil || *a.UnitNumber != *u {
 					continue
 				}
@@ -318,7 +321,7 @@ func (m *matcher) claimUnitNumbers() {
 	}
 
 	for i := range m.info.Interfaces {
-		unitNumber := m.info.Interfaces[i].Spec.UnitNumber
+		unitNumber := vmopv1util.NICInterfaceUnitNumber(&m.info.Interfaces[i].Spec, true)
 		if unitNumber == nil || m.done[i] {
 			continue
 		}

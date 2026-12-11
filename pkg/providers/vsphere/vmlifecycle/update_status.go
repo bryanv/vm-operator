@@ -544,6 +544,7 @@ func reconcileStatusGuest(
 			data.NetworkInfo,
 			specFirstOptions{
 				unitNumbers: features.VMNetworkUnitNumbers,
+				policy:      data.NetworkPolicy,
 				// The planner's decision for the same observation, so that
 				// status reports a change that waits for power-off as the
 				// planner defers it, including on a pass that does not plan.
@@ -1435,6 +1436,9 @@ const (
 // specFirstOptions holds the inputs of the spec-first interface status
 // besides the VM and its observation.
 type specFirstOptions struct {
+	// policy is the network Policy of the pass.
+	policy network.Policy
+
 	// unitNumbers is the value of the VMNetworkUnitNumbers feature. Without
 	// it, status.network.interfaces[].unitNumber is not written, as the
 	// installed CRD does not have the field.
@@ -1832,9 +1836,10 @@ func buildSpecFirstInterfaceStatuses(
 		}
 
 		provider := providerReadyCondition(iface)
-		hardware := hardwareReadyCondition(iface, a, ok, reports.poweredOn)
+		hardware := hardwareReadyCondition(iface, a, ok, reports.poweredOn, opts.policy)
 		if action, ok := interfaceAction(opts.actions, iface.Spec.Name); ok {
 			hardware = powerOffRequiredCondition(hardware, action, nextPowerOffStep(vm))
+			hardware = plannedChangeCondition(hardware, action)
 		}
 		s.Conditions = interfaceConditions(
 			prevConditions[s.Name],
@@ -2021,6 +2026,10 @@ func providerReadyCondition(iface network.InterfaceState) *metav1.Condition {
 // the network readiness of the pass: an adapter whose attachment cannot be
 // compared with a Ready target is retained, as the planner retains it.
 //
+// It is False with HardwarePending while, with policy, the adapter is to be
+// replaced because the interface's spec.type requests another adapter type
+// (spec 021 G16).
+//
 // It is also False while the VM is powered on and the adapter reports an
 // unrecoverable connection error, because a successful reconfigure does not
 // prove a working card (research R5). This is reported only: the planner
@@ -2029,7 +2038,8 @@ func providerReadyCondition(iface network.InterfaceState) *metav1.Condition {
 func hardwareReadyCondition(
 	iface network.InterfaceState,
 	a network.ObservedAdapter,
-	claimed, poweredOn bool) *metav1.Condition {
+	claimed, poweredOn bool,
+	policy network.Policy) *metav1.Condition {
 
 	const t = vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady
 
@@ -2053,6 +2063,10 @@ func hardwareReadyCondition(
 				" not ready. Once it is ready, the adapter is moved to it;"+
 				" restore the previous network in the spec to cancel",
 			a.Key, iface.Spec.Name, providerResourceDescription(iface))
+	case providerReady && network.AdapterTypeChangePending(iface, a, policy):
+		return conditions.FalseCondition(t, network.PlanReasonHardwarePending,
+			"Adapter %d is a %s adapter; it is replaced with the %s adapter that"+
+				" the interface requests", a.Key, a.Type, iface.Spec.Type)
 	case providerReady && a.MAC == "":
 		return conditions.FalseCondition(t, network.ReadinessReasonMACAddressPending,
 			"Adapter %d does not report a MAC address yet", a.Key)
@@ -2191,6 +2205,24 @@ func powerOffRequiredCondition(
 		vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
 		network.PlanReasonPowerOffRequired,
 		"%s. %s", capitalize(action.Message), advice)
+}
+
+// plannedChangeCondition returns the HardwareReady condition of a desired
+// interface whose change the planner cannot make, e.g. an adapter type the
+// guest does not support. Otherwise, it returns hardware unchanged.
+func plannedChangeCondition(
+	hardware *metav1.Condition,
+	action network.Action) *metav1.Condition {
+
+	if action.Kind != network.ActionDeferred ||
+		action.Reason != network.PlanReasonDeviceChangeFailed {
+
+		return hardware
+	}
+	return conditions.FalseCondition(
+		vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+		network.PlanReasonDeviceChangeFailed,
+		"%s. Change the interface in the spec", capitalize(action.Message))
 }
 
 // MarkNetworkInterfaceDeviceFaults sets HardwareReady, and Ready for a

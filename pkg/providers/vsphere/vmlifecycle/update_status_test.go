@@ -2666,6 +2666,121 @@ var _ = Describe("UpdateStatus", func() {
 					})
 				})
 
+				Context("Spec 021 T037: adapter type changes", func() {
+					const guest = "vmwarePhoton64Guest"
+
+					// withGuest installs a ReconcileState whose guest supports
+					// VMXNET3 and E1000e adapters, which are hot-pluggable.
+					withGuest := func(hotPlug bool) {
+						card := func(t string) vimtypes.BaseVirtualDeviceOption {
+							return &vimtypes.VirtualEthernetCardOption{
+								VirtualDeviceOption: vimtypes.VirtualDeviceOption{
+									Type:               t,
+									PlugAndPlay:        true,
+									HotRemoveSupported: true,
+								},
+							}
+						}
+						st := &network.ReconcileState{Policy: data.NetworkPolicy}
+						st.SetEligibilityResolver(func() network.Eligibility {
+							return network.NewEligibility(&vimtypes.VirtualMachineConfigOption{
+								GuestOSDescriptor: []vimtypes.GuestOsDescriptor{{
+									Id:                    guest,
+									SupportsHotPlugPCI:    hotPlug,
+									SupportedEthernetCard: []string{"VirtualVmxnet3", "VirtualE1000e"},
+								}},
+								HardwareOptions: vimtypes.VirtualHardwareOption{
+									VirtualDeviceOption: []vimtypes.BaseVirtualDeviceOption{
+										card("VirtualVmxnet3"), card("VirtualE1000e"),
+									},
+								},
+							}, guest)
+						})
+						vmCtx.Context = network.WithContext(vmCtx.Context, st)
+					}
+
+					// The VM is powered off, so the replacement does not wait,
+					// and only the observation describes it.
+					BeforeEach(func() {
+						vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOff
+						data.NetworkPolicy.ReplaceAttachments = true
+						data.NetworkPolicy.AdapterTypes = true
+						info.Interfaces[1].Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeE1000e
+						withGuest(true)
+					})
+
+					It("Spec 021 T037: is not HardwareReady while the adapter type differs", func() {
+						c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+						Expect(c.Status).To(Equal(metav1.ConditionFalse))
+						Expect(c.Reason).To(Equal(vmopv1.VirtualMachineNetworkInterfaceHardwarePendingReason))
+						Expect(c.Message).To(Equal(fmt.Sprintf("Adapter %d is a VirtualVmxnet3 adapter; it is"+
+							" replaced with the E1000e adapter that the interface requests", key1)))
+						expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionReady,
+							metav1.ConditionFalse, vmopv1.VirtualMachineNetworkInterfaceHardwarePendingReason)
+						expectCond(eth0, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+							metav1.ConditionTrue, "")
+					})
+
+					When("the type is omitted", func() {
+						BeforeEach(func() {
+							info.Interfaces[1].Spec.Type = ""
+						})
+
+						It("Spec 021 T037: is HardwareReady", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionTrue, "")
+						})
+					})
+
+					When("the type is SRIOV", func() {
+						BeforeEach(func() {
+							info.Interfaces[1].Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV
+						})
+
+						It("Spec 021 T037: is HardwareReady, since SR-IOV is excluded from type changes", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionTrue, "")
+						})
+					})
+
+					When("adapter types are not enabled", func() {
+						BeforeEach(func() {
+							data.NetworkPolicy.AdapterTypes = false
+						})
+
+						It("Spec 021 T037: is HardwareReady", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionTrue, "")
+						})
+					})
+
+					When("the guest does not support the requested type", func() {
+						BeforeEach(func() {
+							info.Interfaces[1].Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypePCNet32
+						})
+
+						It("Spec 021 T037: reports the device change that cannot be made", func() {
+							c := cond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+							Expect(c.Status).To(Equal(metav1.ConditionFalse))
+							Expect(c.Reason).To(Equal(network.PlanReasonDeviceChangeFailed))
+							Expect(c.Message).To(ContainSubstring("does not support VirtualPCNet32 adapters"))
+						})
+					})
+
+					When("the replacement cannot be applied while the VM runs", func() {
+						BeforeEach(func() {
+							vmCtx.MoVM.Runtime.PowerState = vimtypes.VirtualMachinePowerStatePoweredOn
+							data.NetworkPolicy.LiveChanges = true
+							withGuest(false)
+						})
+
+						It("Spec 021 T037: reports PowerOffRequired", func() {
+							expectCond(eth1, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady,
+								metav1.ConditionFalse, vmopv1.VirtualMachinePowerOffRequiredReason)
+						})
+					})
+				})
+
 				When("the provider of an interface that needs an adapter is pending", func() {
 					BeforeEach(func() {
 						info.Interfaces[1].Provider = network.Resolution{Phase: network.ResolutionPending}

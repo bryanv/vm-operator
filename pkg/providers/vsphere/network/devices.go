@@ -26,7 +26,8 @@ import (
 // CreateVirtualEthernetCard creates a new VirtualEthernetCard based on the Device
 // and the InterfaceSpec. It resolves the Device's Ethernet card backing and
 // builds the card with BuildAdd, so the create path and the update path's
-// planner build an added card the same way.
+// planner build an added card the same way. The card is of the type the
+// InterfaceSpec names, VMXNET3 by default (CardTypeForInterfaceType).
 func CreateVirtualEthernetCard(
 	ctx context.Context,
 	dev Device,
@@ -46,7 +47,8 @@ func CreateVirtualEthernetCard(
 			ExternalID: externalIDIntent(dev.ExternalID),
 			MAC:        MACPolicy{Pinned: dev.MacAddress},
 		},
-		Backing: backing,
+		Backing:  backing,
+		CardType: CardTypeForInterfaceType(interfaceSpec.Type),
 	})
 	if err != nil {
 		return nil, err

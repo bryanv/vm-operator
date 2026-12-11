@@ -15,6 +15,7 @@ import (
 	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	pkgcfg "github.com/vmware-tanzu/vm-operator/pkg/config"
 	pkgctx "github.com/vmware-tanzu/vm-operator/pkg/context"
+	vmopv1util "github.com/vmware-tanzu/vm-operator/pkg/util/vmopv1"
 )
 
 // ActionKind is the kind of change the planner proposes for a desired
@@ -103,6 +104,10 @@ const (
 	// PlanReasonDeviceChangeFailed is used when the device change for an
 	// action could not be composed.
 	PlanReasonDeviceChangeFailed = "DeviceChangeFailed"
+
+	// PlanReasonHardwarePending means that the interface's adapter is
+	// replaced because its spec.type requests another adapter type.
+	PlanReasonHardwarePending = vmopv1.VirtualMachineNetworkInterfaceHardwarePendingReason
 )
 
 // Action is one planned outcome for a desired interface or for an observed
@@ -322,7 +327,7 @@ func ProposedActions(info *Info, in PlanInput) []Action {
 
 	var actions []Action
 	for _, iface := range info.Interfaces {
-		actions = append(actions, decideInterface(iface, in))
+		actions = append(actions, decideInterface(info, iface, in))
 	}
 	for _, a := range info.Adapters {
 		if action, ok := decideAdapter(info, a); ok {
@@ -397,11 +402,12 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 				continue
 			}
 			// With ReplaceAttachments, a replacement keeps the adapter type it
-			// replaces, as the in-place edit it supersedes did. Any other
-			// card is a VMXNET3 card.
-			var cardType string
+			// replaces, as the in-place edit it supersedes did, unless
+			// spec.type requests another type (replacementCardType). Any
+			// other card is of the type spec.type names, VMXNET3 by default.
+			cardType := CardTypeForInterfaceType(info.Interfaces[i].Spec.Type)
 			if action.Kind == ActionReplace && in.Policy.ReplaceAttachments {
-				name, ok := ReplacementCardType(adapters[action.Adapter].Type)
+				name, ok := replacementCardType(info.Interfaces[i], adapters[action.Adapter], in)
 				if !ok {
 					p.Actions[i] = deferred(action, PlanReasonDeviceChangeFailed, fmt.Sprintf(
 						"%s waits because replacing an adapter of type %s is not supported",
@@ -474,7 +480,7 @@ func BuildPlan(info *Info, in PlanInput) *Plan {
 
 // decideInterface decides the action for one desired interface, before
 // eligibility is considered.
-func decideInterface(iface InterfaceState, in PlanInput) Action {
+func decideInterface(info *Info, iface InterfaceState, in PlanInput) Action {
 	r := iface.Provider
 	m := iface.Match
 	action := Action{Interface: iface.Spec.Name}
@@ -524,7 +530,7 @@ func decideInterface(iface InterfaceState, in PlanInput) Action {
 
 	switch m.Kind {
 	case MatchNone:
-		// TODO(T037): With Policy.AdapterTypes, honor an explicit spec.type.
+		// The new card is of the type spec.type names (BuildPlan).
 		action.Kind = ActionAdd
 		action.Reason = PlanReasonDeviceNotPresent
 		action.Message = fmt.Sprintf("add an adapter for network interface %q", iface.Spec.Name)
@@ -539,9 +545,11 @@ func decideInterface(iface InterfaceState, in PlanInput) Action {
 	case MatchUnitNumber, MatchRecord, MatchIdentity, MatchRestored, MatchOrphan, MatchPositional:
 	}
 
-	// TODO(T037): With Policy.AdapterTypes, an explicit spec.type that differs
-	// from the matched adapter's type is a Replace, decided before any
-	// attachment-only Edit.
+	// An explicit spec.type that differs from the matched adapter's type is a
+	// Replace, decided before any attachment-only Edit (G16).
+	if a, ok := info.adapter(m.AdapterKey); ok && typeReplacement(iface, a, in) {
+		return typeReplaceAction(action, iface, a)
+	}
 
 	switch iface.AttachmentChange {
 	case AttachmentChangeUnchanged:
@@ -616,6 +624,122 @@ func restoreEdit(iface InterfaceState, in PlanInput) bool {
 		in.PowerState == vimtypes.VirtualMachinePowerStatePoweredOn
 }
 
+// typeReplacement reports whether the adapter a that iface claims is
+// replaced because the interface's spec.type requests another adapter type
+// (spec 021 G16, adapterTypeMismatch). It requires Policy.AdapterTypes and
+// Policy.ReplaceAttachments, since a type change is a same-unit replacement.
+// A live VPC restore Edit is applied first; a type change follows on a later
+// pass.
+func typeReplacement(iface InterfaceState, a ObservedAdapter, in PlanInput) bool {
+	return AdapterTypeChangePending(iface, a, in.Policy) && !restoreEdit(iface, in)
+}
+
+// AdapterTypeChangePending reports whether, with policy, the adapter a that
+// iface claims is to be replaced because the interface's spec.type requests
+// another adapter type (spec 021 G16).
+func AdapterTypeChangePending(iface InterfaceState, a ObservedAdapter, policy Policy) bool {
+	return policy.AdapterTypes && policy.ReplaceAttachments &&
+		isClaim(iface.Match.Kind) && adapterTypeMismatch(iface.Spec.Type, a.Type)
+}
+
+// typeReplaceAction makes action the Replace of adapter a with an adapter of
+// the type that iface's spec.type requests. An attachment change of the same
+// interface is applied by the same replacement: the new card is built with
+// the ready target attachment.
+func typeReplaceAction(action Action, iface InterfaceState, a ObservedAdapter) Action {
+	action.Kind = ActionReplace
+	action.Reason = PlanReasonHardwarePending
+	action.Message = fmt.Sprintf(
+		"replace %s adapter %d of network interface %q with a %s adapter",
+		a.Type, a.Key, iface.Spec.Name, iface.Spec.Type)
+	if iface.AttachmentChange == AttachmentChangeReplacement {
+		action.Reason = PlanReasonAttachmentPending
+		action.Message += " attached to its desired network"
+	}
+	return action
+}
+
+// replacementCardType returns the govmomi name of the card type that
+// replaces adapter a of iface at the same unit number, and false when a
+// cannot be replaced.
+//
+// Without Policy.AdapterTypes, the replacement keeps a's type, and only the
+// types whose replacement research R14 validated can be replaced
+// (ReplacementCardType). With Policy.AdapterTypes, every type VM Operator
+// builds can be replaced, and the replacement is of the type spec.type
+// requests, or keeps a's type when spec.type accepts it. Whether the
+// replacement can be applied live is decided separately (liveReplaceVerdict).
+func replacementCardType(iface InterfaceState, a ObservedAdapter, in PlanInput) (string, bool) {
+	if !in.Policy.AdapterTypes {
+		return ReplacementCardType(a.Type)
+	}
+	observed, ok := interfaceTypeOfDevice(a.Type)
+	if !ok {
+		return "", false
+	}
+	if typeReplacement(iface, a, in) {
+		return CardTypeForInterfaceType(iface.Spec.Type), true
+	}
+	return CardTypeForInterfaceType(observed), true
+}
+
+// guestAdapterTypeVerdict returns whether the VM's guest supports the
+// adapter type that an Add, or a replacement for spec.type, builds with
+// Policy.AdapterTypes. vCenter accepts an adapter type the guest does not
+// support, and the guest then has no interface for it (research R14), so VM
+// Operator checks the guest descriptor itself, in every power state. VMXNET3
+// cards, which VM Operator has always built, and replacements that keep the
+// adapter's type are not checked.
+func guestAdapterTypeVerdict(
+	info *Info,
+	action Action,
+	in PlanInput,
+	eligibility func() Eligibility) Verdict {
+
+	supported := Verdict{Supported: true}
+	if !in.Policy.AdapterTypes {
+		return supported
+	}
+	iface, ok := info.interfaceNamed(action.Interface)
+	if !ok {
+		return supported
+	}
+	switch action.Kind {
+	case ActionAdd:
+	case ActionReplace:
+		if a, ok := info.adapter(action.Adapter); !ok || !typeReplacement(iface, a, in) {
+			return supported
+		}
+	case ActionNoOp, ActionEdit, ActionRemove, ActionDeferred:
+		return supported
+	}
+	card := CardTypeForInterfaceType(iface.Spec.Type)
+	if card == "vmxnet3" {
+		return supported
+	}
+	return eligibility().EthernetCard(cardDeviceTypeName(card))
+}
+
+// adapter returns the observed adapter with the given device key.
+func (info *Info) adapter(key int32) (ObservedAdapter, bool) {
+	for _, a := range info.Adapters {
+		if a.Key == key {
+			return a, true
+		}
+	}
+	return ObservedAdapter{}, false
+}
+
+// interfaceNamed returns the desired interface with the given name.
+func (info *Info) interfaceNamed(name string) (InterfaceState, bool) {
+	for _, iface := range info.Interfaces {
+		if iface.Spec.Name == name {
+			return iface, true
+		}
+	}
+	return InterfaceState{}, false
+}
+
 // decideAdapter decides the action for an adapter that no desired interface
 // claims. Protected adapters are never removed.
 func decideAdapter(info *Info, a ObservedAdapter) (Action, bool) {
@@ -649,6 +773,12 @@ func deferIfBlocked(
 
 	if !action.changes() {
 		return action
+	}
+
+	if v := guestAdapterTypeVerdict(info, action, in, eligibility); !v.Supported {
+		// A power-off would not help.
+		return deferred(action, PlanReasonDeviceChangeFailed, fmt.Sprintf(
+			"%s waits because %s", action.Message, v.Message))
 	}
 
 	switch in.PowerState {
@@ -694,13 +824,17 @@ func deferIfBlocked(
 //   - An Add needs the destination card type to be hot-addable, and a Remove
 //     needs the observed card type to be hot-removable, both on a guest that
 //     supports PCI hot plug (Eligibility). An unknown answer is unsupported.
-//   - A Replace, i.e. an attachment change, needs both: the observed card
-//     type hot-removable and the replacement card type, which with
-//     Policy.ReplaceAttachments is the same type, hot-addable. It is
-//     applied as a Remove and an Add at the same unit number in one task, so
-//     the guest sees a new adapter (owner decision, 2026-11-30). Without
-//     Policy.ReplaceAttachments the replacement is a VMXNET3 card at a unit
-//     number vSphere picks, so it waits for power-off, as before. A Replace
+//   - A Replace, i.e. an attachment or adapter type change, needs both: the
+//     observed card type hot-removable and the replacement card type
+//     hot-addable. With Policy.ReplaceAttachments the replacement keeps the
+//     observed type, unless spec.type requests another one with
+//     Policy.AdapterTypes (G16). Only the pairs research R14 validated are
+//     replaced live: VMXNET3 and E1000e, to the same type or to each other.
+//     It is applied as a Remove and an Add at the same unit number in one
+//     task, so the guest sees a new adapter (owner decision, 2026-11-30). Without
+//     Policy.ReplaceAttachments the replacement is a card of the type
+//     spec.type names at a unit number vSphere picks, so it waits for
+//     power-off, as before. A Replace
 //     of an adapter whose type cannot be replaced is left to BuildPlan,
 //     which defers it with PlanReasonDeviceChangeFailed, since a power-off
 //     would not help.
@@ -791,7 +925,7 @@ func deferLive(
 				"%s requires the VM to be powered off", action.Message)), true
 		}
 		var replaceable bool
-		if v, replaceable = liveReplaceVerdict(info, action, eligibility); !replaceable {
+		if v, replaceable = liveReplaceVerdict(info, action, in, eligibility); !replaceable {
 			// BuildPlan defers it with PlanReasonDeviceChangeFailed.
 			return action, false
 		}
@@ -811,30 +945,16 @@ func deferLive(
 
 // liveReplaceVerdict returns whether a Replace, with Policy.ReplaceAttachments,
 // can be applied while the VM is powered on (see deferLive). It returns false
-// as its second result when the observed adapter's type cannot be replaced at
-// all, which BuildPlan reports instead.
+// as its second result when the observed adapter cannot be replaced at all,
+// which BuildPlan reports instead.
 func liveReplaceVerdict(
 	info *Info,
 	action Action,
+	in PlanInput,
 	eligibility func() Eligibility) (Verdict, bool) {
 
-	var (
-		a     ObservedAdapter
-		found bool
-	)
-	for _, o := range info.Adapters {
-		if o.Key == action.Adapter {
-			a, found = o, true
-			break
-		}
-	}
-	var iface InterfaceState
-	for _, i := range info.Interfaces {
-		if i.Spec.Name == action.Interface {
-			iface = i
-			break
-		}
-	}
+	a, found := info.adapter(action.Adapter)
+	iface, _ := info.interfaceNamed(action.Interface)
 	switch {
 	case !found || a.device == nil:
 		return unsupported("adapter %d is not observed", action.Adapter), true
@@ -842,15 +962,23 @@ func liveReplaceVerdict(
 		return unsupported("adapter %d is matched to network interface %q only by its position",
 			action.Adapter, action.Interface), true
 	}
-	if _, ok := ReplacementCardType(a.Type); !ok {
+	card, ok := replacementCardType(iface, a, in)
+	if !ok {
 		return Verdict{}, false
 	}
-	// The replacement keeps the adapter's type, so the same type must be both
-	// hot-removable and hot-addable.
+	// Only the pairs research R14 validated are replaced live: VMXNET3 and
+	// E1000e, to the same type or to each other.
+	dest := cardDeviceTypeName(card)
+	_, sourceValidated := ReplacementCardType(a.Type)
+	_, destValidated := ReplacementCardType(dest)
+	if !sourceValidated || !destValidated {
+		return unsupported("replacing a %s adapter with a %s adapter is not validated while the VM is powered on",
+			a.Type, dest), true
+	}
 	if v := eligibility().HotRemove(a.Type); !v.Supported {
 		return v, true
 	}
-	return eligibility().HotAdd(a.Type), true
+	return eligibility().HotAdd(dest), true
 }
 
 // liveValidated reports whether action is a change of a kind that has been
@@ -951,9 +1079,8 @@ func buildPlannedAdd(
 		Backing:   in.CardBackings[iface.Spec.Name],
 		CardType:  cardType,
 	}
-	if in.UnitNumbers {
-		add.UnitNumber = iface.Spec.UnitNumber
-	}
+	// An SR-IOV interface is unnumbered (vmopv1util.NICInterfaceUnitNumber).
+	add.UnitNumber = vmopv1util.NICInterfaceUnitNumber(&iface.Spec, in.UnitNumbers)
 	return BuildAdd(add)
 }
 

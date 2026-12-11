@@ -7,6 +7,7 @@ package network
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 )
@@ -88,31 +89,55 @@ func (e Eligibility) HotRemove(deviceType string) Verdict {
 	return Verdict{Supported: true}
 }
 
+// EthernetCard reports whether the VM's guest supports adapters of the given
+// concrete type, e.g. "VirtualE1000e", in any power state. It requires the
+// type in the guest descriptor's supportedEthernetCard, which vCenter does
+// not enforce (research R14): an adapter of an unsupported type is added, but
+// the guest has no interface for it.
+func (e Eligibility) EthernetCard(deviceType string) Verdict {
+	d, v, ok := e.guestDescriptor()
+	if !ok {
+		return v
+	}
+	if !slices.Contains(d.SupportedEthernetCard, deviceType) {
+		return unsupported("guest ID %s does not support %s adapters", e.guestID, deviceType)
+	}
+	return Verdict{Supported: true}
+}
+
 // guestHotPlug returns true when the guest descriptor of the VM's guest ID
 // supports PCI hot plug. Otherwise it returns the unsupported verdict.
 func (e Eligibility) guestHotPlug() (Verdict, bool) {
-	if e.err != nil {
+	d, v, ok := e.guestDescriptor()
+	if !ok {
+		return v, false
+	}
+	if !d.SupportsHotPlugPCI {
 		return unsupported(
+			"guest ID %s does not support PCI hot plug", e.guestID), false
+	}
+	return Verdict{}, true
+}
+
+// guestDescriptor returns the guest descriptor of the VM's guest ID.
+// Otherwise it returns the unsupported verdict.
+func (e Eligibility) guestDescriptor() (*vimtypes.GuestOsDescriptor, Verdict, bool) {
+	if e.err != nil {
+		return nil, unsupported(
 			"the VM's configuration options could not be read: %v", e.err), false
 	}
 	if e.option == nil {
-		return unsupported("the VM's configuration options are not known"), false
+		return nil, unsupported("the VM's configuration options are not known"), false
 	}
 	if e.guestID == "" {
-		return unsupported("the VM's guest ID is not known"), false
+		return nil, unsupported("the VM's guest ID is not known"), false
 	}
 	for i := range e.option.GuestOSDescriptor {
-		d := &e.option.GuestOSDescriptor[i]
-		if d.Id != e.guestID {
-			continue
+		if d := &e.option.GuestOSDescriptor[i]; d.Id == e.guestID {
+			return d, Verdict{}, true
 		}
-		if !d.SupportsHotPlugPCI {
-			return unsupported(
-				"guest ID %s does not support PCI hot plug", e.guestID), false
-		}
-		return Verdict{}, true
 	}
-	return unsupported(
+	return nil, unsupported(
 		"the VM's configuration options do not describe guest ID %s", e.guestID), false
 }
 
@@ -150,11 +175,9 @@ func DeviceTypeName(dev vimtypes.BaseVirtualDevice) string {
 	return t.Name()
 }
 
-// addDeviceTypeName returns the concrete type name of the card BuildAdd
-// builds for a planned Add.
-//
-// TODO(T037): With Policy.AdapterTypes, honor an explicit spec.type, as
-// BuildAdd will.
-func addDeviceTypeName(_ InterfaceState) string {
-	return DeviceTypeName(&vimtypes.VirtualVmxnet3{})
+// addDeviceTypeName returns the concrete type name of the card BuildPlan
+// builds for a planned Add: the type spec.type names, VMXNET3 by default
+// (CardTypeForInterfaceType).
+func addDeviceTypeName(iface InterfaceState) string {
+	return cardDeviceTypeName(CardTypeForInterfaceType(iface.Spec.Type))
 }

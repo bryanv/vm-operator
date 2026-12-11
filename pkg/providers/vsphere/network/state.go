@@ -496,8 +496,12 @@ type Policy struct {
 	// per-interface status fields.
 	InterfaceStatus bool
 
-	// AdapterTypes honors explicit interface adapter types and replaces an
-	// adapter whose type does not match.
+	// AdapterTypes honors explicit interface adapter types: an adapter whose
+	// type differs from an explicit spec.type is replaced at the same unit
+	// number, an explicit type must be one the guest supports, and every type
+	// VM Operator builds can be replaced. SR-IOV is excluded (spec 021 G16).
+	// It requires ReplaceAttachments. Without it, a new card is still of the
+	// type spec.type names, as on the main update path.
 	AdapterTypes bool
 }
 
@@ -506,15 +510,14 @@ type Policy struct {
 // Each field is wired to pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 // by the last task of its delivery group. Until then, each field is a literal
 // false so the restructured code reproduces today's behavior even when the
-// capability is enabled. LiveChanges, InterfaceStatus, and ReplaceAttachments
-// are wired.
+// capability is enabled. Every field is wired.
 func PolicyFromContext(ctx context.Context) Policy {
 	on := pkgcfg.FromContext(ctx).Features.VMNetworkHotPlug
 	p := Policy{
 		LiveChanges:        on,
 		ReplaceAttachments: on,
 		InterfaceStatus:    on,
-		AdapterTypes:       false,
+		AdapterTypes:       on,
 	}
 	if fn, ok := ctx.Value(policyOverrideContextKey).(func(*Policy)); ok && fn != nil {
 		fn(&p)

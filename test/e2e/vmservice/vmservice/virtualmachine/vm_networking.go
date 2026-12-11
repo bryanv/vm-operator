@@ -1088,6 +1088,106 @@ func VMNetworkSpec(ctx context.Context, inputGetter func() VMNetworkSpecInput) {
 			Expect(runningVMBootTime(ctx, propCollector, vmMoRef)).To(Equal(bootTime), "the VM was power-cycled")
 		})
 
+		// Spec 021 T037: with network hot plug, an adapter whose type
+		// differs from an explicit spec.type is replaced at the same unit
+		// number. VMXNET3 and E1000e are replaced live, without a power
+		// cycle, on a guest that supports PCI hot plug and both types.
+		// Clearing the type afterward keeps the replaced adapter.
+		It("Should replace the adapter of a running VM when its type changes", Label("experimental"), func() {
+			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
+			skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.NetworkHotPlugCapabilityName)
+
+			vmToCreate := &vmopv1a2.VirtualMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: input.WCPNamespaceName,
+					Name:      vmName,
+				},
+				Spec: vmopv1a2.VirtualMachineSpec{
+					ImageName:    linuxVMIName,
+					ClassName:    clusterResources.VMClassName,
+					StorageClass: clusterResources.StorageClassName,
+					PowerState:   vmopv1a2.VirtualMachinePowerStateOn,
+				},
+			}
+			vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vmToCreate, false)
+			vmoperator.WaitForVirtualMachineToExist(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
+			vmoperator.WaitForVirtualMachinePowerState(ctx, config, svClusterClient, input.WCPNamespaceName, vmName, vmopv1.VirtualMachinePowerStateOn)
+			vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
+
+			key := ctrlclient.ObjectKey{Name: vmName, Namespace: input.WCPNamespaceName}
+			vmMoRef := types.ManagedObjectReference{
+				Type:  "VirtualMachine",
+				Value: vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, input.WCPNamespaceName, vmName),
+			}
+			propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
+			bootTime := runningVMBootTime(ctx, propCollector, vmMoRef)
+
+			oldCard := onlyEthernetCard(Default, ctx, propCollector, vmMoRef)
+			oldUnit := oldCard.GetVirtualDevice().UnitNumber
+			Expect(oldUnit).ToNot(BeNil(), "the VM's adapter has no unit number")
+
+			// Change to the other type of the pair research R14 validated.
+			var (
+				newType     vmopv1.VirtualMachineNetworkInterfaceType
+				newCardType types.BaseVirtualDevice
+			)
+			switch oldCard.(type) {
+			case *types.VirtualVmxnet3:
+				newType, newCardType = vmopv1.VirtualMachineNetworkInterfaceTypeE1000e, &types.VirtualE1000e{}
+			case *types.VirtualE1000e:
+				newType, newCardType = vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3, &types.VirtualVmxnet3{}
+			default:
+				Skip(fmt.Sprintf("Test requires a VMXNET3 or E1000e adapter, not %T", oldCard))
+			}
+
+			By("Request another adapter type while the VM is running")
+			Eventually(func(g Gomega) {
+				g.Expect(vmoperator.PatchVirtualMachine(ctx, svClusterClient, input.WCPNamespaceName, vmName, func(vm *vmopv1.VirtualMachine) error {
+					if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) != 1 {
+						return fmt.Errorf("expected one network interface, got %+v", vm.Spec.Network)
+					}
+					vm.Spec.Network.Interfaces[0].Type = newType
+					return nil
+				}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
+			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out changing the network interface type of VirtualMachine %s", vmName)
+
+			By("The adapter is replaced live at its unit number and the interface is Ready")
+			var newKey int32
+			Eventually(func(g Gomega) {
+				card := onlyEthernetCard(g, ctx, propCollector, vmMoRef)
+				g.Expect(card).To(BeAssignableToTypeOf(newCardType))
+				g.Expect(card.GetVirtualDevice().UnitNumber).To(Equal(oldUnit))
+				newKey = card.GetVirtualDevice().Key
+
+				vm := &vmopv1.VirtualMachine{}
+				g.Expect(svClusterClient.Get(ctx, key, vm)).To(Succeed())
+				g.Expect(vm.Status.PowerState).To(Equal(vmopv1.VirtualMachinePowerStateOn))
+				g.Expect(vm.Status.Network).ToNot(BeNil())
+				g.Expect(vm.Status.Network.Interfaces).To(HaveLen(1))
+				s := vm.Status.Network.Interfaces[0]
+				c := meta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionReady)
+				g.Expect(c).ToNot(BeNil())
+				g.Expect(c.Status).To(Equal(metav1.ConditionTrue))
+			}, config.GetIntervals("default", "wait-virtual-machine-condition-update")...).Should(Succeed(), "VirtualMachine %s adapter was not replaced with the requested type", vmName)
+			Expect(runningVMBootTime(ctx, propCollector, vmMoRef)).To(Equal(bootTime), "the VM was power-cycled")
+
+			By("Clearing the type keeps the replaced adapter")
+			Eventually(func(g Gomega) {
+				g.Expect(vmoperator.PatchVirtualMachine(ctx, svClusterClient, input.WCPNamespaceName, vmName, func(vm *vmopv1.VirtualMachine) error {
+					if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) != 1 {
+						return fmt.Errorf("expected one network interface, got %+v", vm.Spec.Network)
+					}
+					vm.Spec.Network.Interfaces[0].Type = ""
+					return nil
+				}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
+			}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out clearing the network interface type of VirtualMachine %s", vmName)
+			Consistently(func(g Gomega) {
+				card := onlyEthernetCard(g, ctx, propCollector, vmMoRef)
+				g.Expect(card).To(BeAssignableToTypeOf(newCardType))
+				g.Expect(card.GetVirtualDevice().Key).To(Equal(newKey))
+			}, config.GetIntervals("default", "consistent-virtual-machine-condition")...).Should(Succeed(), "VirtualMachine %s adapter changed again", vmName)
+		})
+
 		// Spec 021 T029: for an attachment change applied while the VM is
 		// powered off, the power cycle is the revalidation signal. Status
 		// accepts no guest NIC data while the VM is off, and accepts only
@@ -1454,6 +1554,23 @@ func runningVMBootTime(
 	Expect(pc.RetrieveOne(ctx, ref, []string{"runtime.bootTime"}, &vmMO)).To(Succeed(), "failed to get the boot time of VM %s", ref.Value)
 	Expect(vmMO.Runtime.BootTime).ToNot(BeNil(), "VM %s has no boot time", ref.Value)
 	return *vmMO.Runtime.BootTime
+}
+
+// onlyEthernetCard returns the only Ethernet card of a vSphere VM.
+func onlyEthernetCard(
+	g Gomega,
+	ctx context.Context,
+	pc *property.Collector,
+	ref types.ManagedObjectReference) types.BaseVirtualDevice {
+
+	GinkgoHelper()
+
+	var vmMO mo.VirtualMachine
+	g.Expect(pc.RetrieveOne(ctx, ref, []string{"config.hardware.device"}, &vmMO)).To(Succeed(), "failed to get the devices of VM %s", ref.Value)
+	g.Expect(vmMO.Config).ToNot(BeNil(), "VM %s has no config", ref.Value)
+	ethCards := object.VirtualDeviceList(vmMO.Config.Hardware.Device).SelectByType((*types.VirtualEthernetCard)(nil))
+	g.Expect(ethCards).To(HaveLen(1), "VM %s should have one EthernetCard configured", ref.Value)
+	return ethCards[0]
 }
 
 // expectInterfaceUnchanged checks that the named network interface still

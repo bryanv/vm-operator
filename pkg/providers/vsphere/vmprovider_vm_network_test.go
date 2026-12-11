@@ -204,7 +204,7 @@ func vmNetworkTests() {
 			vm.Spec.Network.Interfaces = []vmopv1.VirtualMachineNetworkInterfaceSpec{
 				{
 					Name:    "eth0",
-					Type:    vmopv1.VirtualMachineNetworkInterfaceTypeE1000, // TODO: Will be vmxnet3 until honor Type
+					Type:    vmopv1.VirtualMachineNetworkInterfaceTypeE1000,
 					Network: &vmopv1common.PartialObjectRef{Name: "VM Network"},
 				},
 				{
@@ -230,8 +230,8 @@ func vmNetworkTests() {
 			// (PCNet32) is dropped, not reassigned to eth1.
 			Expect(l).To(HaveLen(2))
 
-			By("eth0 gets a newly created card, not its own class device", func() {
-				_, ok := l[0].(*vimtypes.VirtualVmxnet3)
+			By("eth0 gets a newly created card of its type, not its own class device", func() {
+				_, ok := l[0].(*vimtypes.VirtualE1000)
 				Expect(ok).To(BeTrue())
 				backing, ok := l[0].GetVirtualDevice().Backing.(*vimtypes.VirtualEthernetCardNetworkBackingInfo)
 				Expect(ok).To(BeTrue())
@@ -2403,6 +2403,86 @@ func vmNetworkTests() {
 						})
 					})
 
+					// Spec 021 T037: with adapter types, a running VM's
+					// adapter whose type differs from spec.type is replaced at
+					// the same unit number in one reconfigure, and its provider
+					// resource is kept, since its attachment does not change.
+					Context("Spec 021 T037: a live adapter type change", func() {
+						BeforeEach(func() {
+							parentCtx = network.WithPolicyOverride(parentCtx, func(p *network.Policy) {
+								p.InterfaceStatus = true
+								p.LiveChanges = true
+								p.ReplaceAttachments = true
+								p.AdapterTypes = true
+							})
+							parentCtx = network.WithEligibilityOverride(parentCtx, hotPlugEligibility)
+						})
+
+						card := func(vcVM *object.VirtualMachine) vimtypes.BaseVirtualDevice {
+							GinkgoHelper()
+							devList, err := vcVM.Device(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							l := devList.SelectByType(&vimtypes.VirtualEthernetCard{})
+							Expect(l).To(HaveLen(1))
+							return l[0]
+						}
+
+						It("Spec 021 T037: replaces the adapter with the requested type and keeps its provider resource", func() {
+							vcVM := createVM(vmopv1.VirtualMachinePowerStateOn)
+							oldCR := getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)
+							Expect(oldCR).ToNot(BeNil())
+
+							dev := card(vcVM)
+							Expect(dev).To(BeAssignableToTypeOf(&vimtypes.VirtualVmxnet3{}))
+							oldUnit := dev.GetVirtualDevice().UnitNumber
+							Expect(oldUnit).ToNot(BeNil())
+
+							vm.Spec.Network.Interfaces[0].Type = vmopv1.VirtualMachineNetworkInterfaceTypeE1000e
+
+							By("the pass that submits the replacement keeps the VM running", func() {
+								Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
+								Expect(vcVM.PowerState(ctx)).To(Equal(vimtypes.VirtualMachinePowerStatePoweredOn))
+							})
+
+							By("the next pass observes the new adapter and keeps the provider resource", func() {
+								Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+								after := card(vcVM)
+								Expect(after).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+								Expect(after.GetVirtualDevice().UnitNumber).To(Equal(oldUnit))
+								np.assertEthernetCard(ctx, after, vm.Spec.Network.Interfaces[0], 0)
+								Expect(getNetworkInterfaceCR(ctx, np, vm, networkName0, interfaceName0)).
+									To(HaveField("ObjectMeta.UID", oldCR.GetUID()))
+
+								Expect(vm.Status.Network).ToNot(BeNil())
+								Expect(vm.Status.Network.Interfaces).ToNot(BeEmpty())
+								s := vm.Status.Network.Interfaces[0]
+								Expect(s.Name).To(Equal(interfaceName0))
+								Expect(conditions.Conditions(s.Conditions).
+									IsTrue(vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)).To(BeTrue())
+							})
+
+							By("a later pass changes nothing", func() {
+								key := card(vcVM).GetVirtualDevice().Key
+								Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+								Expect(card(vcVM)).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+								Expect(card(vcVM).GetVirtualDevice().Key).To(Equal(key))
+							})
+						})
+
+						It("Spec 021 T037: keeps the adapter when the type is cleared", func() {
+							vcVM := createVM(vmopv1.VirtualMachinePowerStateOn)
+							vm.Spec.Network.Interfaces[0].Type = vmopv1.VirtualMachineNetworkInterfaceTypeE1000e
+							Expect(onePass()).To(MatchError(vsphere.ErrReconfigure))
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							key := card(vcVM).GetVirtualDevice().Key
+
+							vm.Spec.Network.Interfaces[0].Type = ""
+							Expect(createOrUpdateVM(ctx, vmProvider, vm)).To(Succeed())
+							Expect(card(vcVM)).To(BeAssignableToTypeOf(&vimtypes.VirtualE1000e{}))
+							Expect(card(vcVM).GetVirtualDevice().Key).To(Equal(key))
+						})
+					})
+
 					It("does not retire anything on a pass that submits network device changes", func() {
 						createVM(vmopv1.VirtualMachinePowerStateOff)
 
@@ -3129,23 +3209,29 @@ func cleanupFailedEvents(all []string) []string {
 }
 
 // hotPlugEligibility is the live-change Eligibility of a vcsim VM whose guest
-// supports PCI hot plug and whose VMXNET3 cards can be hot-added and
-// hot-removed, which vcsim's own configuration option does not describe.
+// supports PCI hot plug and VMXNET3 and E1000e adapters, and whose VMXNET3
+// and E1000e cards can be hot-added and hot-removed, which vcsim's own
+// configuration option does not describe.
 func hotPlugEligibility() network.Eligibility {
 	const guestID = "otherLinuxGuest"
+	card := func(t string) vimtypes.BaseVirtualDeviceOption {
+		return &vimtypes.VirtualEthernetCardOption{
+			VirtualDeviceOption: vimtypes.VirtualDeviceOption{
+				Type:               t,
+				PlugAndPlay:        true,
+				HotRemoveSupported: true,
+			},
+		}
+	}
 	return network.NewEligibility(&vimtypes.VirtualMachineConfigOption{
-		GuestOSDescriptor: []vimtypes.GuestOsDescriptor{
-			{Id: guestID, SupportsHotPlugPCI: true},
-		},
+		GuestOSDescriptor: []vimtypes.GuestOsDescriptor{{
+			Id:                    guestID,
+			SupportsHotPlugPCI:    true,
+			SupportedEthernetCard: []string{"VirtualVmxnet3", "VirtualE1000e"},
+		}},
 		HardwareOptions: vimtypes.VirtualHardwareOption{
 			VirtualDeviceOption: []vimtypes.BaseVirtualDeviceOption{
-				&vimtypes.VirtualEthernetCardOption{
-					VirtualDeviceOption: vimtypes.VirtualDeviceOption{
-						Type:               "VirtualVmxnet3",
-						PlugAndPlay:        true,
-						HotRemoveSupported: true,
-					},
-				},
+				card("VirtualVmxnet3"), card("VirtualE1000e"),
 			},
 		},
 	}, guestID)

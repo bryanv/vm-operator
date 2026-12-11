@@ -896,6 +896,19 @@ var _ = Describe("Install", func() {
 					assertField(true, fields...)
 				},
 				Entry("network interface unitNumber", "network.interfaces.[].unitNumber"),
+				// Type SRIOV marks an interface whose unit number does not
+				// identify its device, so the field is kept without
+				// VMServiceClasslessVM.
+				Entry("network interface type", "network.interfaces.[].type"),
+			)
+
+			DescribeTable("vm api should not have spec fields",
+				func(field string) {
+					fields := specFieldPath(field)
+					assertField(false, fields...)
+				},
+				Entry("network interface vnumaNodeID", "network.interfaces.[].vnumaNodeID"),
+				Entry("network interface vmxnet3", "network.interfaces.[].vmxnet3"),
 			)
 
 			DescribeTable("vm api should have status fields",
@@ -931,6 +944,14 @@ var _ = Describe("Install", func() {
 				Entry("network interface conditions", "network.interfaces.[].conditions"),
 				Entry("network interface hardware", "network.interfaces.[].hardware"),
 			)
+
+			// Network hot plug honors an explicit interface type (spec 021
+			// G16), so the field is kept without VMServiceClasslessVM.
+			It("keeps the network interface type and no other Classless field", func() {
+				assertField(true, specFieldPath("network.interfaces.[].type")...)
+				assertField(false, specFieldPath("network.interfaces.[].vnumaNodeID")...)
+				assertField(false, specFieldPath("network.interfaces.[].vmxnet3")...)
+			})
 
 			DescribeTable("vm api should not have network unit number fields",
 				func(field string) {

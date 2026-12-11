@@ -413,7 +413,6 @@ func Install( //nolint:gocyclo
 							specFieldPath("advanced", "vmxSwapEnabled"),
 							specFieldPath("advanced", "pnumaNodeAffinity"),
 							specFieldPath("advanced", "extraConfig"),
-							specFieldPath("network", "interfaces", "[]", "type"),
 							specFieldPath("network", "interfaces", "[]", "vnumaNodeID"),
 							specFieldPath("network", "interfaces", "[]", "vmxnet3"),
 							specFieldPath("network", "interfaces", "[]", "advancedProperties"),
@@ -433,6 +432,26 @@ func Install( //nolint:gocyclo
 							specCELPath("network", "interfaces", "[]"),
 							"vmxnet3",
 						); err != nil {
+
+							return err
+						}
+					}
+
+					// The interface type is also used by VMNetworkUnitNumbers:
+					// type SRIOV marks an interface whose unit number does not
+					// identify its device, and the NIC unit-number backfill
+					// records it. Network hot plug honors an explicit type
+					// (spec 021 G16). Remove the field only when none of these
+					// features is enabled.
+					if !features.VMServiceClasslessVM && !features.VMNetworkUnitNumbers &&
+						!features.VMNetworkHotPlug {
+
+						if err := removeFields(
+							ctx,
+							k,
+							obj,
+							shouldRemoveFields,
+							specFieldPath("network", "interfaces", "[]", "type")); err != nil {
 
 							return err
 						}

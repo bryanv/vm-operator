@@ -332,9 +332,22 @@ type VirtualMachineNetworkInterfaceSpec struct {
 	// +kubebuilder:validation:Enum=VMXNet3;SRIOV;E1000;E1000e;VMXNet2;PCNet32
 
 	// Type is the NIC device model when set (VMXNet3, SRIOV, or legacy vSphere
-	// types: E1000, E1000e, VMXNet2, PCNet32). If omitted, VMXNet3 will be used
-	// for new network interfaces. When vmxnet3 tuning is present, Type must be
-	// VMXNet3.
+	// types: E1000, E1000e, VMXNet2, PCNet32). If omitted when the VM is
+	// created, the model of the matching network device in the VM Class's
+	// ConfigSpec is used, or VMXNet3 when there is none. An interface added
+	// later without a Type gets a VMXNet3 device. When vmxnet3 tuning is
+	// present, Type must be VMXNet3.
+	//
+	// With the network hot plug capability, a device whose model differs from
+	// the specified Type is replaced with a device of that Type at the same
+	// unitNumber, which the guest sees as a new device. The replacement waits
+	// for the VM to be powered off unless the change can be applied while it
+	// runs. A Type that the guest operating system does not support is
+	// reported and not applied.
+	//
+	// SRIOV devices cannot be created yet: an SRIOV interface without an
+	// SR-IOV device gets a VMXNet3 device, and SRIOV takes no part in device
+	// replacement.
 	Type VirtualMachineNetworkInterfaceType `json:"type,omitempty"`
 
 	// +optional

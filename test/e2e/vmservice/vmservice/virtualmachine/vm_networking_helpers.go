@@ -23,6 +23,8 @@ import (
 	netopv1alpha1 "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	vpcv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 
+	vmopv1a2 "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
+	vmopv1 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	vmopv1common "github.com/vmware-tanzu/vm-operator/api/v1alpha6/common"
 	ncpv1alpha1 "github.com/vmware-tanzu/vm-operator/external/ncp/api/v1alpha1"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/framework"
@@ -30,6 +32,7 @@ import (
 	e2eConfig "github.com/vmware-tanzu/vm-operator/test/e2e/vmservice/config"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/vmservice/consts"
 	"github.com/vmware-tanzu/vm-operator/test/e2e/vmservice/lib/vmoperator"
+	"github.com/vmware-tanzu/vm-operator/test/e2e/vmservice/skipper"
 )
 
 const (
@@ -329,4 +332,202 @@ func expectExternalInterfaceReleased(
 	Consistently(expectReleased,
 		config.GetIntervals("default", "consistent-virtual-machine-network-interface")...).Should(Succeed(),
 		"external network interface %s should stay released", netIf.GetName())
+}
+
+// createLinuxVM creates a VM from the default Linux image and, when it is
+// powered on, waits for it to be on and to report an IP address.
+func createLinuxVM(
+	ctx context.Context,
+	config *e2eConfig.E2EConfig,
+	clusterProxy framework.ClusterProxyInterface,
+	c ctrlclient.Client,
+	resources *e2eConfig.Resources,
+	ns, name, imageName string,
+	on bool) {
+
+	GinkgoHelper()
+
+	powerState := vmopv1a2.VirtualMachinePowerStateOff
+	if on {
+		powerState = vmopv1a2.VirtualMachinePowerStateOn
+	}
+	vm := &vmopv1a2.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: vmopv1a2.VirtualMachineSpec{
+			ImageName:    imageName,
+			ClassName:    resources.VMClassName,
+			StorageClass: resources.StorageClassName,
+			PowerState:   powerState,
+		},
+	}
+	vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, vm, false)
+	vmoperator.WaitForVirtualMachineToExist(ctx, config, c, ns, name)
+	if on {
+		vmoperator.WaitForVirtualMachinePowerState(ctx, config, c, ns, name, vmopv1.VirtualMachinePowerStateOn)
+		vmoperator.WaitForVirtualMachineIP(ctx, config, c, ns, name)
+	}
+}
+
+// patchNetworkInterfaces retries a patch of the VM's network interface list
+// until it is accepted.
+func patchNetworkInterfaces(
+	ctx context.Context,
+	config *e2eConfig.E2EConfig,
+	c ctrlclient.Client,
+	ns, vmName, what string,
+	fn func([]vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error)) {
+
+	GinkgoHelper()
+
+	Eventually(func(g Gomega) {
+		g.Expect(vmoperator.PatchVirtualMachine(ctx, c, ns, vmName, func(vm *vmopv1.VirtualMachine) error {
+			if vm.Spec.Network == nil || len(vm.Spec.Network.Interfaces) == 0 {
+				return fmt.Errorf("VM has no network interfaces: %+v", vm.Spec.Network)
+			}
+			out, err := fn(vm.Spec.Network.Interfaces)
+			if err != nil {
+				return err
+			}
+			vm.Spec.Network.Interfaces = out
+			return nil
+		}, ctrlclient.MergeFromWithOptimisticLock{})).To(Succeed())
+	}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "Timed out %s of VirtualMachine %s", what, vmName)
+}
+
+// withInterfaceLikeFirst returns the interfaces with one more named interface
+// that copies the first one's network and type, with the given type override
+// when it is not empty. It lets vSphere and admission assign the MAC address
+// and unit number.
+func withInterfaceLikeFirst(
+	ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec,
+	name string,
+	typ vmopv1.VirtualMachineNetworkInterfaceType) []vmopv1.VirtualMachineNetworkInterfaceSpec {
+
+	added := *ifaces[0].DeepCopy()
+	added.Name = name
+	added.MACAddr = ""
+	added.UnitNumber = nil
+	if typ != "" {
+		setInterfaceType(&added, typ)
+	}
+	return append(ifaces, added)
+}
+
+// withoutInterface returns the interfaces without the named one.
+func withoutInterface(
+	ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec,
+	name string) []vmopv1.VirtualMachineNetworkInterfaceSpec {
+
+	out := make([]vmopv1.VirtualMachineNetworkInterfaceSpec, 0, len(ifaces))
+	for _, i := range ifaces {
+		if i.Name != name {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// ethCardByUnit returns the Ethernet card of a vSphere VM at the unit number.
+func ethCardByUnit(
+	g Gomega,
+	ctx context.Context,
+	pc *property.Collector,
+	ref types.ManagedObjectReference,
+	unit int32) types.BaseVirtualEthernetCard {
+
+	GinkgoHelper()
+
+	cards, err := getEthCards(ctx, pc, ref)
+	g.Expect(err).ToNot(HaveOccurred())
+	for _, c := range cards {
+		if u := c.GetVirtualEthernetCard().UnitNumber; u != nil && *u == unit {
+			return c
+		}
+	}
+	g.Expect(false).To(BeTrue(), "VM %s has no Ethernet card at unit %d", ref.Value, unit)
+	return nil
+}
+
+// expectCardIs checks that the card has the device key and MAC address. VDS
+// reuses a device key for a same-unit replacement, so the MAC address is the
+// evidence that the card was not replaced.
+func expectCardIs(g Gomega, card types.BaseVirtualEthernetCard, deviceKey int32, mac string) {
+	GinkgoHelper()
+
+	c := card.GetVirtualEthernetCard()
+	g.Expect(c.Key).To(Equal(deviceKey), "the adapter's device key changed")
+	g.Expect(c.MacAddress).To(Equal(mac), "the adapter's MAC address changed")
+}
+
+// expectHardwareNotReady checks that the interface reports HardwareReady=False
+// with the reason.
+func expectHardwareNotReady(g Gomega, s *vmopv1.VirtualMachineNetworkInterfaceStatus, reason string) {
+	GinkgoHelper()
+
+	g.Expect(s).ToNot(BeNil())
+	c := apimeta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionHardwareReady)
+	g.Expect(c).ToNot(BeNil(), "interface %s has no HardwareReady condition", s.Name)
+	g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(c.Reason).To(Equal(reason), "interface %s: %s", s.Name, c.Message)
+}
+
+// expectInterfaceReady checks that the interface reports Ready=True.
+func expectInterfaceReady(g Gomega, s *vmopv1.VirtualMachineNetworkInterfaceStatus) {
+	GinkgoHelper()
+
+	g.Expect(s).ToNot(BeNil())
+	c := apimeta.FindStatusCondition(s.Conditions, vmopv1.VirtualMachineNetworkInterfaceConditionReady)
+	g.Expect(c).ToNot(BeNil(), "interface %s has no Ready condition", s.Name)
+	g.Expect(c.Status).To(Equal(metav1.ConditionTrue), "interface %s: %s", s.Name, c.Message)
+}
+
+// skipUnlessNetworkHotPlug skips the spec unless the Supervisor supports both
+// mutable networks and network hot plug.
+func skipUnlessNetworkHotPlug(config *e2eConfig.E2EConfig) {
+	GinkgoHelper()
+
+	skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.MutableNetworksCapabilityName)
+	skipper.SkipUnlessSupervisorCapabilityEnabled(config.SupervisorCapabilities, consts.NetworkHotPlugCapabilityName)
+}
+
+// secondVDSNetwork returns the name of a NetOP network in the namespace other
+// than the one the VM's NetOP network interfaces use, or an empty string when
+// there is none.
+func secondVDSNetwork(
+	ctx context.Context,
+	c ctrlclient.Client,
+	namespace, vmName string) string {
+
+	var ifaces netopv1alpha1.NetworkInterfaceList
+	if err := c.List(ctx, &ifaces, ctrlclient.InNamespace(namespace)); err != nil {
+		return ""
+	}
+	used := map[string]bool{}
+	for _, i := range ifaces.Items {
+		for _, ref := range i.OwnerReferences {
+			if ref.Kind == "VirtualMachine" && ref.Name == vmName {
+				used[i.Spec.NetworkName] = true
+			}
+		}
+	}
+
+	var list netopv1alpha1.NetworkList
+	if err := c.List(ctx, &list, ctrlclient.InNamespace(namespace)); err != nil {
+		return ""
+	}
+	for _, n := range list.Items {
+		if !used[n.Name] {
+			return n.Name
+		}
+	}
+	return ""
+}
+
+// setInterfaceType sets the type of the interface. The VMXNet3 tuning fields
+// are only valid on a VMXNet3 interface, so they are cleared for any other type.
+func setInterfaceType(iface *vmopv1.VirtualMachineNetworkInterfaceSpec, typ vmopv1.VirtualMachineNetworkInterfaceType) {
+	iface.Type = typ
+	if typ != vmopv1.VirtualMachineNetworkInterfaceTypeVMXNet3 {
+		iface.VMXNet3 = nil
+	}
 }

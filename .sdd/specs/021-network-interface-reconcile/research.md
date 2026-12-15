@@ -94,7 +94,7 @@ This verifies copy isolation for the exercised nested pointer and wire omission 
 
 The pinned govmomi `EditDevice` helper merely submits the provided device with operation Edit. Vcsim replaces its stored device during Edit without establishing real-host type-transition support. Neither is sufficient evidence for enabling this operation.
 
-**Planned handling:** G16 and AC24–AC25 replace the draft's adapter-type exclusion and non-default-type deferral. `Policy.AdapterTypes` gates explicit-type create/add and replacement. Match hardware by the existing identity rules first, including exact unit-number matching, then compare the explicit desired concrete type with the observed type. A mismatch is a replacement of that matched adapter; type must not become another identity selector or cause fallback to a different unit. An omitted type preserves existing matched/class/image hardware and otherwise defaults to VMXNet3 for a new interface.
+**Planned handling:** G16 and AC24–AC25 replace the draft's adapter-type exclusion and non-default-type deferral. `Policy.AdapterTypes` gates explicit-type create/add and replacement. Match hardware by the existing identity rules first, including exact unit-number matching, then compare the explicit desired concrete type with the observed type. A mismatch is a replacement of that matched adapter; type must not become another identity selector or cause fallback to a different unit. Amended 2026-12-14 (owner): an omitted type takes the class ConfigSpec device's type on create and is VMXNet3 only without one; on update the webhook's VMXNet3 default replaces a matched adapter of another type, and the planner accepts the observed type of an unset type.
 
 Construct a fresh destination-type device and submit Remove+Add in one reconfigure at the same unit number. Apply the ready provider attachment, its MAC policy, the agreed connection defaults, and only tuning supported by the destination type. Do not copy subtype-specific fields blindly. A type-only change must not by itself allocate a replacement provider CR; if the attachment also changes, use the existing readiness and disconnect/reconnect contract. Preserve the existing card until the pair is eligible, and defer with an actionable reason when live replacement is unsupported. Observe actual type, key, and MAC afterward, invalidate prior guest data, and verify a subsequent pass is a no-op. R14 must validate each supported pair before live activation; retaining an explicit offline path does not authorize the operator to power-cycle a VM.
 
@@ -423,6 +423,51 @@ Same testbed as above (vCenter 9.2.0 build 25967536, NSX 9.2.0.0 build 25967425)
 - **IP.** The recreated SubnetPort got a new IP (172.26.0.58), while the guest kept its earlier lease (172.26.0.62), which VM Operator published from Tools about 15 s after the Edit. That is an artifact of the simulation, which makes a new allocation; a restore brings back the original allocation.
 
 Not covered: a real NSX restore, the gated attachment Edit (needs `Policy.EditAttachments`), and a SubnetPort that reports Ready without an attachment ID, which nsx-operator could not be made to produce.
+
+### T034 E2E runs on VDS and VPC, 2026-12-12 to 2026-12-14
+
+The branch at `7a0f5c7f6` (controller image `1.9.0-7a0f5c7f6`) was exercised with the experimental E2E cases in `vm_networking.go`, `vm_guestcustomization.go`, `vm_nic_extra_config.go`, and the VPC cases, on one VDS and one VPC Supervisor (both Photon OS guests). The `experimental` labels were kept on every case. The first runs failed only because of wrong expectations in the new cases, which were corrected; no product code changed.
+
+**Testbeds and capabilities**
+
+- VDS testbed: `supports_VM_service_mutable_networks` and `supports_VM_service_network_hot_plug` on. `supports_vm_service_byo_network_interface`, `supports_vm_service_network_interface_unit_numbers`, and `supports_vm_service_classless_vm` off, so the external-interface, numbered-interface, and NIC-tuning cases skipped. Hot plug was added to `spec.supervisor` of the Capabilities CR, and the controller reads `status.supervisor`.
+- VPC testbed: first run with hot plug off (capability-absent parity), then with all five capabilities on. Enabling is one-way, so the testbed stays enabled.
+
+**Capability-absent parity (VPC, hot plug off).** The existing cases (mutability, status naming, power-off but no power-on with a pending interface, orphan provider-resource deletion, LinuxPrep re-customization after an add) passed unchanged. Every capability-gated case skipped.
+
+**Passed on hardware** (AC numbers are those the case exercises):
+
+| Case | VDS | VPC |
+| --- | --- | --- |
+| Status entry named after its Ethernet card; pending interface can power off but not on; provider resource of a removed interface deleted after its card is gone | pass | pass |
+| Pending interface reports a status entry immediately (AC12) | pass | pass |
+| Add and remove an interface of a running VM without a power cycle (AC1, AC2) | pass | pass |
+| Adapter of a running VM replaced when its type changes, VMXNET3 and E1000e (AC24) | pass | pass |
+| Stale guest data not reported across a powered-off attachment change (T029) | skipped (VPC only) | pass |
+| Adapter of a re-pointed interface of a running VM replaced (T033) | skipped (VPC only) | pass |
+| Old attachment kept while a re-pointed network is missing, then restored (AC5) | pass | pass |
+| Power-on blocked until a missing re-pointed network is restored (G2) | pass | pass |
+| Pending interface changes of a suspended VM applied when it resumes | pass | pass |
+| Explicit adapter type on a hot-added interface (AC25) | pass | pass |
+| LinuxPrep: live interface add and remove does not re-customize, the next power cycle does (G15) | pass | pass |
+| External network interfaces, unit numbers, NIC tuning | skipped (capability off) | pass |
+
+Cases that failed on their first run were fixed and rerun individually on the testbed where they failed; the full set was not rerun in one pass after the fixes. The VPC type-change case was rerun after the type-clearing step was removed from it (AC25 amendment), and the VDS run predates that removal.
+
+**Not validated on hardware**
+
+- Deferral of an unsupported live adapter change while an independent interface is added. The Photon guest does not support E1000 adapters, so the plan reports `DeviceChangeFailed` ("guest ID vmwarePhoton64Guest does not support VirtualE1000 adapters") rather than `PowerOffRequired`, and the case skips. It needs a guest that supports a type outside the validated live pairs.
+- Re-point to a second VDS network (the namespace has one network), provider migration and overlap handoff (T028), operator restart with a replacement pending, a guest without PCI hot plug, a VM without Tools, Windows Sysprep, NSX-T, and SR-IOV.
+- Guest invalidation when both the device key and MAC are reused after a type change (follow-on, see below).
+
+**Findings**
+
+- **A suspended VM is never reconfigured.** Interface changes made while it is suspended stay pending: the new interface reports `ProviderReady=False/ProviderPending` and `HardwareReady=Unknown/AttachmentUnknown` (the provider resource is not created until the VM runs), and there is no `PowerOffRequired` and no retiring entry for a removed interface. On resume the changes apply live and the removed interface's provider resource is deleted. When an interface is removed and a new one added in the same edit, the new interface takes over the unowned adapter (same device key and MAC); the adapter is not replaced. The status text during suspension does not say that resuming applies the change.
+- **vSphere stops reporting the customization start time after a live NIC change** on the Photon guest. The customization hash annotation and the boot time are the reliable evidence that no re-customization happened.
+- **Fresh VMs are rejected until upgraded.** With unit numbers on, a VM patched before its first reconcile is rejected with "modifying this VM is not allowed until it is upgraded". Cases that edit interfaces right after create must retry.
+- **Classless VM and interface type.** With `supports_vm_service_classless_vm` on, the VMXNet3 tuning field is present on VMXNet3 interfaces, so changing the type needs the field cleared (`vmxnet3 tuning fields require interface type VMXNet3`), and the mutating webhook defaults an unset type to VMXNet3 on update. The owner decided on 2026-12-14 (AC25 and G16 amended) that an unset type takes the VM Class ConfigSpec device's type on create and is VMXNet3 only without one, and that on update the webhook default (VMXNet3) governs. The planner is unchanged: it accepts the observed type of an unset type, so the replacement comes from the webhook default, and capability-absent behavior is unchanged. The `type` godoc, `plan.md`, `provider-design.md`, `replacement.md`, and `model.md` were brought in line.
+- **Same IP after a re-point on VPC.** A new SubnetPort can hand out the same address, so a different IP is not evidence of replacement. The cases check a new MAC at the same unit number, and a guest report that matches the new adapter.
+- **AC24 versus the implementation.** AC24 and G16 were amended on 2026-12-14 (owner) to say a type change invalidates guest data when the device key or MAC changes, so the old wording no longer applies; the following describes the gap that remains. For a live replacement, vSphere gives the new card a new MAC, so a stale report fails the identity check. When key and MAC are both reused (a pinned MAC), the implementation accepts a stale report until Tools reports again; the persisted invalidation needs the operation record of T017 and R9, which is not built (Q7). The E2E cases check a changed MAC and cannot test the reuse case.
 
 ### Implementation verification on a Supervisor, 2026-11-15
 

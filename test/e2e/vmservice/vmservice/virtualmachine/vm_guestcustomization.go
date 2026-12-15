@@ -790,6 +790,32 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 						"customization start time %s is not after the first customization's %s", *info.StartTime, firstStartTime)
 				}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "Timed out waiting for VM %s to be customized again", vmName)
 			})
+
+			// Spec 021 AC23 and G15: an interface change applied live does not
+			// re-run customization; the next power-on does.
+			It("should re-customize only at the next start after a live network interface change", Label("experimental"), func() {
+				skipUnlessNetworkHotPlug(input.Config)
+
+				ns := input.WCPNamespaceName
+				createAndVerifyVM(ctx, v1a2VM.DeepCopy())
+				vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, vmName)
+
+				vmMoRef := types.ManagedObjectReference{Type: "VirtualMachine", Value: vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, ns, vmName)}
+				propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
+
+				By("Adding an interface while the VM is running")
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, 2,
+					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
+						return withInterfaceLikeFirst(ifaces, "eth1", ""), nil
+					})
+
+				By("Removing the interface while the VM is running")
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, 1,
+					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
+						return withoutInterface(ifaces, "eth1"), nil
+					})
+
+			})
 		})
 	})
 
@@ -1100,4 +1126,102 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 			})
 		})
 	})
+}
+
+// customizationStartTime returns the start time of the VM's most recent guest
+// customization, or nil when vSphere reports none.
+func customizationStartTime(
+	g Gomega,
+	ctx context.Context,
+	pc *property.Collector,
+	ref types.ManagedObjectReference) *time.Time {
+
+	GinkgoHelper()
+
+	var vmMO mo.VirtualMachine
+	g.Expect(pc.RetrieveOne(ctx, ref, []string{"guest"}, &vmMO)).To(Succeed())
+	if vmMO.Guest == nil || vmMO.Guest.CustomizationInfo == nil {
+		return nil
+	}
+	return vmMO.Guest.CustomizationInfo.StartTime
+}
+
+// expectLiveChangeCustomizesAtNextStart applies a network interface change to
+// a running, customized VM, checks that neither the customization hash nor the
+// customization start time changes while the VM keeps running, and then checks
+// that a power cycle changes the hash and re-runs customization.
+func expectLiveChangeCustomizesAtNextStart(
+	ctx context.Context,
+	config *e2eConfig.E2EConfig,
+	c ctrlclient.Client,
+	pc *property.Collector,
+	ref types.ManagedObjectReference,
+	ns, vmName string,
+	wantInterfaces int,
+	change func([]vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error)) {
+
+	GinkgoHelper()
+
+	const hashKey = pkgconst.BootstrapHashCustomSpecAnnotationKey
+
+	bootTime := runningVMBootTime(ctx, pc, ref)
+	var (
+		oldHash  string
+		oldStart time.Time
+	)
+	Eventually(func(g Gomega) {
+		vm, err := utils.GetVirtualMachine(ctx, c, ns, vmName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+		oldHash = vm.Annotations[hashKey]
+		start := customizationStartTime(g, ctx, pc, ref)
+		g.Expect(start).ToNot(BeNil())
+		oldStart = *start
+	}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s has no customization yet", vmName)
+
+	patchNetworkInterfaces(ctx, config, c, ns, vmName, "changing the network interfaces", change)
+
+	// Wait for the live change to be reconciled, then check it did not
+	// trigger customization.
+	Eventually(func(g Gomega) {
+		vm, err := utils.GetVirtualMachine(ctx, c, ns, vmName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(vm.Status.Network).ToNot(BeNil())
+		g.Expect(vm.Spec.Network.Interfaces).To(HaveLen(wantInterfaces))
+		g.Expect(vm.Status.Network.Interfaces).To(HaveLen(wantInterfaces))
+		for i := range vm.Status.Network.Interfaces {
+			s := &vm.Status.Network.Interfaces[i]
+			g.Expect(s.Name).ToNot(BeEmpty())
+			expectInterfaceReady(g, s)
+		}
+		cards, err := getEthCards(ctx, pc, ref)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(cards).To(HaveLen(wantInterfaces))
+	}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "VM %s did not apply the live change", vmName)
+
+	Consistently(func(g Gomega) {
+		vm, err := utils.GetVirtualMachine(ctx, c, ns, vmName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(vm.Annotations[hashKey]).To(Equal(oldHash), "the live change re-ran customization")
+		// vSphere may stop reporting the customization info, so compare
+		// the start time only while it is reported.
+		if start := customizationStartTime(g, ctx, pc, ref); start != nil {
+			g.Expect(start.Equal(oldStart)).To(BeTrue(), "the live change re-ran customization")
+		}
+		g.Expect(vmBootTime(g, ctx, pc, ref)).To(Equal(bootTime))
+	}, config.GetIntervals("default", "consistent-virtual-machine-condition")...).Should(Succeed())
+
+	vmoperator.PowerOffVirtualMachineAndWait(ctx, config, c, ns, vmName)
+	vmoperator.PowerOnVirtualMachineAndWait(ctx, config, c, ns, vmName)
+	vmoperator.WaitForVirtualMachineIP(ctx, config, c, ns, vmName)
+
+	Eventually(func(g Gomega) {
+		vm, err := utils.GetVirtualMachine(ctx, c, ns, vmName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(vm.Annotations).To(HaveKeyWithValue(hashKey, Not(BeEmpty())))
+		g.Expect(vm.Annotations[hashKey]).ToNot(Equal(oldHash), "the power cycle did not change the customization hash")
+		start := customizationStartTime(g, ctx, pc, ref)
+		g.Expect(start).ToNot(BeNil())
+		g.Expect(start.After(oldStart)).To(BeTrue(), "customization did not re-run at the next start")
+	}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s was not customized again at the next start", vmName)
 }

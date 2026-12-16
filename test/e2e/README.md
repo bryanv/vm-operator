@@ -231,6 +231,8 @@ The primary configuration is in `vmservice/config/wcp.yaml`:
 | `FLEX_UPGRADE_PHASE` | `prepare` creates the legacy Flex VM Classes fixtures; `verify` checks them after the external operator upgrade | Unset | ❌ |
 | `FLEX_UPGRADE_RUN_ID` | Unique DNS label used for fixture names and the cross-run checkpoint; must be identical in both phases | Unset | ❌ |
 
+Stretched Supervisor testbeds are detected automatically during suite setup, before any zone bindings are created. A Supervisor with more than one `AvailabilityZone` is treated as stretched; specs that need a stretched Supervisor skip otherwise. No environment variable is needed or read for this.
+
 #### Namespace Management
 
 The `E2E_NAMESPACE` variable controls which Kubernetes namespace the tests use. It's automatically passed through all Makefile targets to the test configuration.

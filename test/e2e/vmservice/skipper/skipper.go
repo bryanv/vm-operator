@@ -6,7 +6,6 @@ package skipper
 
 import (
 	"context"
-	"os"
 
 	. "github.com/onsi/gomega"
 
@@ -37,9 +36,9 @@ func SkipUnlessInfraIs(clusterInfra, requiredInfra string) {
 	}
 }
 
-func SkipUnlessStretchSupervisorIsEnabled() {
-	// Skip the test for 1CP and 1Worker if the stretch supervisor is enabled
-	if os.Getenv("STRETCHED_SUPERVISOR") != "true" {
+func SkipUnlessStretchSupervisorIsEnabled(config *config.E2EConfig) {
+	// Skip the test for 1CP and 1Worker if the Supervisor is not stretched.
+	if !config.StretchedSupervisor {
 		framework.SkipInternalf(1, "skip the test due to StretchSupervisor is not enabled")
 	}
 }

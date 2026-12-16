@@ -36,6 +36,17 @@ func ListAvailabilityZones(ctx context.Context, client ctrlclient.Client) (*topo
 	return availabilityZoneList, nil
 }
 
+// IsStretchedSupervisor reports whether the Supervisor spans more than one
+// availability zone. A stretched testbed has one AvailabilityZone per zone
+// cluster, while a single-zone testbed has exactly one.
+func IsStretchedSupervisor(ctx context.Context, k8sClient ctrlclient.Client) (bool, error) {
+	azs, err := ListAvailabilityZones(ctx, k8sClient)
+	if err != nil {
+		return false, fmt.Errorf("failed to list availability zones: %w", err)
+	}
+	return len(azs.Items) > 1, nil
+}
+
 // GetHostsPerZone returns accurate mapping of zone names to their associated host IDs.
 func GetHostsPerZone(ctx context.Context, k8sClient ctrlclient.Client, kubeconfigPath string) ([]ZoneHostInfo, error) {
 	// Get all availability zones (cluster-scoped)

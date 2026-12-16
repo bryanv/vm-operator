@@ -29,6 +29,11 @@ type E2EConfig struct {
 	// SupervisorCapabilities is the read-only snapshot loaded during suite setup.
 	// It is runtime state and must not be supplied by the configuration file.
 	SupervisorCapabilities map[string]bool `json:"-"`
+
+	// StretchedSupervisor reports whether the Supervisor spans more than one
+	// availability zone. It is detected during suite setup, before any zone
+	// bindings are created, and is runtime state rather than configuration.
+	StretchedSupervisor bool `json:"-"`
 }
 
 // VeeamConfig holds the Veeam Backup & Replication connection settings.

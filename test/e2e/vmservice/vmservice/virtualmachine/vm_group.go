@@ -2236,7 +2236,7 @@ func VMGroupSpec(ctx context.Context, inputGetter func() VMGroupSpecInput) {
 		)
 
 		BeforeEach(func() {
-			skipper.SkipUnlessStretchSupervisorIsEnabled()
+			skipper.SkipUnlessStretchSupervisorIsEnabled(input.Config)
 			skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.VMPlacementPoliciesCapabilityName)
 
 			By("Verifying there are at least 3 zones bound with the Supervisor")
@@ -2695,7 +2695,7 @@ func VMGroupSpec(ctx context.Context, inputGetter func() VMGroupSpecInput) {
 			)
 
 			BeforeEach(func() {
-				skipper.SkipUnlessStretchSupervisorIsEnabled()
+				skipper.SkipUnlessStretchSupervisorIsEnabled(input.Config)
 
 				namespaceZones, err := wcp.ListZonesByNamespace(ctx, input.ClusterProxy.GetClient(), tmpNamespaceName)
 				Expect(err).NotTo(HaveOccurred())
@@ -3620,7 +3620,7 @@ func VMGroupSpec(ctx context.Context, inputGetter func() VMGroupSpecInput) {
 		BeforeEach(func() {
 			topologyKey = hostTopoKey
 
-			skipper.SkipUnlessStretchSupervisorIsEnabled()
+			skipper.SkipUnlessStretchSupervisorIsEnabled(input.Config)
 			skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.VMPlacementPoliciesCapabilityName)
 			skipper.SkipUnlessSupervisorCapabilityEnabled(input.Config.SupervisorCapabilities, consts.VMAffinityDuringExecutionCapabilityName)
 			skipper.SkipUnlessSupervisorHasAtleastOneZoneWithHostCount(ctx, clusterProxy, 3)
@@ -3933,7 +3933,7 @@ func VMGroupSpec(ctx context.Context, inputGetter func() VMGroupSpecInput) {
 
 			When("VMs specify requiredDuringSchedulingRequiredDuringExecution", Label("experimental", consts.HardAffinityDuringExecutionLabel), func() {
 				BeforeEach(func() {
-					skipper.SkipUnlessStretchSupervisorIsEnabled()
+					skipper.SkipUnlessStretchSupervisorIsEnabled(input.Config)
 				})
 
 				var (

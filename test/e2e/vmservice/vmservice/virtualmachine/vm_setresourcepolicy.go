@@ -204,7 +204,7 @@ func VMSetResourcePolicySpec(ctx context.Context, inputGetter func() VMSetResour
 		BeforeEach(func() {
 			// A Zone has to be removable, which needs a stretched Supervisor
 			// with more than one workload domain.
-			skipper.SkipUnlessStretchSupervisorIsEnabled()
+			skipper.SkipUnlessStretchSupervisorIsEnabled(setup.config)
 
 			By("Binding all Zones bound with the Supervisor to the temporary namespace")
 

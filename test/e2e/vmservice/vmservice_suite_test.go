@@ -165,6 +165,10 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 	config.SupervisorCapabilities, err = common.LoadSupervisorCapabilities(ctx, vmsvcClusterProxy)
 	Expect(err).NotTo(HaveOccurred(), "failed to load Supervisor capabilities")
 
+	By("Detecting whether the Supervisor is stretched")
+	config.StretchedSupervisor, err = utils.IsStretchedSupervisor(ctx, vmsvcClusterProxy.GetClient())
+	Expect(err).NotTo(HaveOccurred(), "failed to detect whether the Supervisor is stretched")
+
 	if phase := os.Getenv("FLEX_UPGRADE_PHASE"); phase != "" {
 		// The staged upgrade runs against a baseline that serves only v1alpha5.
 		// Its durable namespace and content library are prepared by the runner;
@@ -294,7 +298,7 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 		config.GetVariable("VMOPNamespace"), config.GetVariable("VMOPDeploymentName"),
 		config.GetVariable("VMOPManagerCommand"), config.GetVariable("EnvWorkloadIsolation"))
 
-	if workloadIsolationFSSEnabled && os.Getenv("STRETCHED_SUPERVISOR") == "true" {
+	if workloadIsolationFSSEnabled && config.StretchedSupervisor {
 		supervisorID := vcenter.GetSupervisorIDFromKubeconfig(ctx, kubeconfigPath)
 		err := svClusterProxy.CreateMissingZoneBindingsWithSupervisor(supervisorID, []string{"zone-2", "zone-3"})
 		Expect(err).ToNot(HaveOccurred(), "failed to update zone bindings with supervisor")
@@ -330,7 +334,7 @@ var _ = SynchronizedAfterSuite(func() {
 	}
 
 	if workloadIsolationFSSEnabled &&
-		os.Getenv("STRETCHED_SUPERVISOR") == "true" &&
+		config.StretchedSupervisor &&
 		svClusterProxy != nil {
 		kubeconfigPath := config.InfraConfig.KubeconfigPath
 		supervisorID := vcenter.GetSupervisorIDFromKubeconfig(context.Background(), kubeconfigPath)

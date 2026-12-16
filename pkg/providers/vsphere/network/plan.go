@@ -854,10 +854,10 @@ func deferIfBlocked(
 //   - VDS, named, NSX VPC, and NSX-T networks are validated live (research
 //     R1, R5, R14, and the VPC testbed; NSX-T is taken to behave as VPC, its
 //     other flavor), so an Add or Remove waits for power-off only when the
-//     configured provider or a desired interface's provider is unknown. The
-//     SR-IOV is not validated, so an SR-IOV adapter
-//     is never added or removed live. SR-IOV adapters also report
-//     plugAndPlay=false, but hotRemoveSupported=true.
+//     configured provider or a desired interface's provider is unknown.
+//     SR-IOV is not validated, so an SR-IOV adapter is never added or
+//     removed live. SR-IOV adapters also report plugAndPlay=false, but
+//     hotRemoveSupported=true.
 //
 // A numbered Add never targets an occupied unit number: MatchInterfaces
 // claims the adapter at an interface's unit number before any other pass, so

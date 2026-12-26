@@ -1258,6 +1258,19 @@ var _ = Describe("Reconcile", Label(testlabels.V1Alpha4), func() {
 								{Name: "eth1", UnitNumber: ptr.To(int32(10))},
 							}
 						})
+						When("the planner adopts an SR-IOV card by attachment identity", func() {
+							BeforeEach(func() {
+								observe(func(info *network.Info) {
+									info.Interfaces[1].Match = network.Match{Kind: network.MatchIdentity, AdapterKey: 4002}
+								})
+							})
+							It("keeps a numbered miss out of the boot order", func() {
+								Expect(err).ToNot(HaveOccurred())
+								Expect(configSpec.BootOptions).ToNot(BeNil())
+								Expect(ethDeviceKeys()).To(BeEmpty())
+							})
+						})
+
 						It("omits the network boot entry rather than using another card", func() {
 							Expect(err).ToNot(HaveOccurred())
 							Expect(configSpec.BootOptions).ToNot(BeNil())

@@ -71,8 +71,8 @@ var adapterRecordInterface = func(_ ObservedAdapter, _ types.UID) (string, bool)
 //     unnumbered interface never claims an adapter at a unit number that
 //     another interface declares.
 //  1. Unit number. When VMNetworkUnitNumbers is enabled, a numbered interface
-//     claims the adapter at exactly its unit number or nothing. A numbered
-//     interface never uses any other evidence and never takes part in the
+//     claims only at its unit number, except for the SR-IOV adoption below.
+//     A numbered interface never takes part in the
 //     positional fallback. An interface whose type is SRIOV is unnumbered
 //     whatever its unit number (vmopv1util.NICInterfaceUnitNumber), because
 //     SR-IOV cards sit outside the unit-number band.
@@ -91,7 +91,9 @@ var adapterRecordInterface = func(_ ObservedAdapter, _ types.UID) (string, bool)
 //     interface with none claims the first unclaimed adapter that a VM-owned,
 //     unreferenced provider resource for the same interface name matches
 //     (an orphan), also in unit-number order.
-//  5. Positional. The remaining unnumbered interfaces, in spec order and
+//  5. A numbered miss can adopt a remaining SR-IOV card by attachment
+//     identity for reconciliation and MAC assignment only (spec 008).
+//  6. Positional. The remaining unnumbered interfaces, in spec order and
 //     including the Pending, Failed, and Unknown ones, are zipped with the
 //     remaining adapters in unit-number order. Adapters without a unit
 //     number sort last, and ties break by device key. The observed device
@@ -110,6 +112,7 @@ func MatchInterfaces(ctx context.Context, info *Info) {
 	m.claimRecords()
 	m.claimUniqueIdentities()
 	m.claimInSpecOrder()
+	m.adoptSriovCards()
 	m.claimPositionally()
 	m.classify()
 	m.dispose()
@@ -568,6 +571,22 @@ func reportsAttachment(obj ctrlclient.Object) bool {
 	return false
 }
 
+// adoptSriovCards preserves class SR-IOV cards outside the NIC unit band.
+// Let unnumbered interfaces claim by identity first, as on the create path.
+func (m *matcher) adoptSriovCards() {
+	for i, iface := range m.info.Interfaces {
+		if !m.numbered[i] || iface.Match.Kind != MatchNone || iface.Provider.Phase != ResolutionReady {
+			continue
+		}
+		for _, a := range m.identityCandidates(i) {
+			if _, ok := a.device.(*vimtypes.VirtualSriovEthernetCard); ok {
+				m.claim(i, a, MatchIdentity, "SR-IOV attachment outside the NIC unit band")
+				break
+			}
+		}
+	}
+}
+
 func (m *matcher) claimPositionally() {
 	adapters := m.availableAdapters()
 
@@ -579,6 +598,17 @@ func (m *matcher) claimPositionally() {
 		if next >= len(adapters) {
 			// No adapter remains, so the interface stays MatchNone.
 			break
+		}
+		if m.unitNumbers {
+			for j := next; j < len(adapters); j++ {
+				if EthCardPreferredForInterfaceType(adapters[j].device, m.info.Interfaces[i].Spec.Type) {
+					// Preserve unit order among the remaining adapters.
+					chosen := adapters[j]
+					copy(adapters[next+1:j+1], adapters[next:j])
+					adapters[next] = chosen
+					break
+				}
+			}
 		}
 		m.claim(i, adapters[next], MatchPositional, fmt.Sprintf(
 			"position %d of the remaining interfaces and adapters", next))

@@ -1493,18 +1493,13 @@ var _ = Describe("MatchInterfaces parity with MapEthernetDevicesToSpecIdx", Labe
 		}),
 	)
 
-	// These cases diverged from the mapping MapEthernetDevicesToSpecIdx
-	// computed before spec 021 T018: the accepted shared positional fallback
-	// (Q5) applies with MutableNetworks, the identity predicate is
-	// FindMatchingEthCard's, numbered interfaces match exactly, and identity
-	// precedes position. Since T018, MapEthernetDevicesToSpecIdx derives from
-	// the shared match, so it returns the shared result. The second column is
-	// the pre-T018 result, kept for reference only.
-	DescribeTable("MapEthernetDevicesToSpecIdx follows the shared match where it differs from the pre-T018 mapping",
-		func(tc parityCase, _ /* pre-T018 result */, expectedMatched map[int32]int, expectedKinds []network.MatchKind) {
+	// The planner can claim by identity and position where the mapping for
+	// legacy status cannot. Both must honor declared slots.
+	DescribeTable("compares the planner with the authoritative device mapping",
+		func(tc parityCase, expectedLegacy, expectedMatched map[int32]int, expectedKinds []network.MatchKind) {
 			legacy, matched, info := tc.run()
 			Expect(matched).To(Equal(expectedMatched))
-			Expect(legacy).To(Equal(expectedMatched))
+			Expect(legacy).To(Equal(expectedLegacy))
 
 			var got []network.MatchKind
 			for _, iface := range info.Interfaces {
@@ -1546,7 +1541,7 @@ var _ = Describe("MatchInterfaces parity with MapEthernetDevicesToSpecIdx", Labe
 				}(),
 				devices: indistinguishableCards(2),
 			},
-			map[int32]int{4000: 0, 4001: 1},
+			map[int32]int{4001: 0},
 			map[int32]int{4001: 0},
 			[]network.MatchKind{network.MatchUnitNumber, network.MatchNone}),
 		Entry("immutable: ready identity takes precedence over device order",
@@ -1606,5 +1601,24 @@ var _ = Describe("MatchInterfaces SR-IOV interfaces", Label(testlabels.API), fun
 		network.MatchInterfaces(matchContext(true), info)
 		Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchUnitNumber))
 		Expect(info.Interfaces[0].Match.AdapterKey).To(Equal(int32(4000)))
+	})
+
+	It("adopts a matching SR-IOV card on a numbered miss without taking a regular NIC", func() {
+		iface := numbered(readyIface("eth0", dvpgTarget(matchPGA)), 9)
+		sriov := &vimtypes.VirtualSriovEthernetCard{VirtualEthernetCard: dvpgCard(4001, 17, matchPGA).VirtualEthernetCard}
+		info := matchInfo([]network.InterfaceState{iface}, dvpgCard(4000, 7, matchPGA), sriov)
+		network.MatchInterfaces(matchContext(true), info)
+		Expect(info.Interfaces[0].Match.Kind).To(Equal(network.MatchIdentity))
+		Expect(info.Interfaces[0].Match.AdapterKey).To(Equal(int32(4001)))
+		Expect(info.Interfaces[0].AttachmentChange).To(Equal(network.AttachmentChangeUnchanged))
+	})
+
+	It("prefers an SR-IOV card for an SRIOV interface in the positional fallback", func() {
+		iface := network.InterfaceState{}
+		iface.Spec.Type = vmopv1.VirtualMachineNetworkInterfaceTypeSRIOV
+		sriov := &vimtypes.VirtualSriovEthernetCard{VirtualEthernetCard: dvpgCard(4001, 17, matchPGA).VirtualEthernetCard}
+		info := matchInfo([]network.InterfaceState{iface}, dvpgCard(4000, 7, matchPGA), sriov)
+		network.MatchInterfaces(matchContext(true), info)
+		Expect(info.Interfaces[0].Match.AdapterKey).To(Equal(int32(4001)))
 	})
 })

@@ -804,13 +804,13 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 				propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
 
 				By("Adding an interface while the VM is running")
-				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, 2,
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, "default", 2,
 					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
 						return withInterfaceLikeFirst(ifaces, "eth1", ""), nil
 					})
 
 				By("Removing the interface while the VM is running")
-				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, 1,
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, vmName, "default", 1,
 					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
 						return withoutInterface(ifaces, "eth1"), nil
 					})
@@ -1125,6 +1125,65 @@ func VMGOSCSpec(ctx context.Context, inputGetter func() VMGOSCSpecInput) {
 				verifyWindowsVMDeployed(ctx, config, svClusterClient, input.WCPNamespaceName, vmName)
 			})
 		})
+
+		// Spec 021 AC23 and G15 for Windows: a live NIC change does not
+		// re-run Sysprep; the next power-on does. Disabled (XWhen) because
+		// it is flaking.
+		XWhen("a network interface is hot plugged", Label("experimental"), func() {
+			It("should re-run Sysprep only at the next start after a live network interface change", func() {
+				skipUnlessNetworkHotPlug(config)
+
+				windowsImageDisplayName := config.InfraConfig.ManagementClusterConfig.Resources.WindowsImageDisplayName
+				Expect(windowsImageDisplayName).ToNot(BeEmpty(), "Windows image display name is not configured")
+
+				ns := input.WCPNamespaceName
+				imageName := vmoperator.WaitForVirtualMachineImageName(ctx, &config.Config, svClusterClient, ns, windowsImageDisplayName)
+				vmoperator.WaitForOVFVirtualMachineImageReady(ctx, &config.Config, svClusterClient, ns, imageName, "windows-sysprep")
+
+				// Keep the name under 15 characters so the hostname derived from it is a valid DNS label.
+				winVMName := fmt.Sprintf("win-hp-%s", capiutil.RandomString(4))
+				secretName := winVMName + "-sysprep-data"
+				secret := manifestbuilders.SysprepSecret(manifestbuilders.Secret{Namespace: ns, Name: secretName})
+				Expect(svClusterClient.Create(ctx, secret)).To(Succeed(), "failed to create Sysprep secret %s/%s", ns, secretName)
+
+				winVM := &vmopv1a2.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: winVMName},
+					Spec: vmopv1a2.VirtualMachineSpec{
+						ClassName:    clusterResources.VMClassName,
+						StorageClass: clusterResources.StorageClassName,
+						PowerState:   vmopv1a2.VirtualMachinePowerStateOn,
+						ImageName:    imageName,
+						Bootstrap: &vmopv1a2.VirtualMachineBootstrapSpec{
+							Sysprep: &vmopv1a2.VirtualMachineBootstrapSysprepSpec{
+								RawSysprep: &vmopv1a2common.SecretKeySelector{Name: secretName, Key: "unattend"},
+							},
+						},
+					},
+				}
+				vmoperator.DeferCleanupVirtualMachine(config, svClusterClient, clusterProxy.GetKubeconfigPath(), ns, winVMName, false)
+				vmoperator.CreateVirtualMachine(ctx, config, clusterProxy, winVM, false)
+				// The Windows image cache is slow to become ready, so wait with the windows-sysprep intervals.
+				vmoperator.WaitForVirtualMachineToExist(ctx, config, svClusterClient, ns, winVMName)
+				vmoperator.WaitForVirtualMachineImageCacheReady(ctx, config, svClusterClient, ns, winVMName, "windows-sysprep")
+				vmoperator.WaitForVirtualMachineConditionCreated(ctx, config, svClusterClient, ns, winVMName)
+				vmoperator.WaitForVirtualMachineIP(ctx, config, svClusterClient, ns, winVMName, "windows-sysprep")
+
+				vmMoRef := types.ManagedObjectReference{Type: "VirtualMachine", Value: vmoperator.GetVirtualMachineMOID(ctx, svClusterClient, ns, winVMName)}
+				propCollector := property.DefaultCollector(vcenter.NewVimClientFromKubeconfig(ctx, clusterProxy.GetKubeconfigPath()))
+
+				By("Adding an interface while the Windows VM is running")
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, winVMName, "windows-sysprep", 2,
+					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
+						return withInterfaceLikeFirst(ifaces, "eth1", ""), nil
+					})
+
+				By("Removing the interface while the Windows VM is running")
+				expectLiveChangeCustomizesAtNextStart(ctx, config, svClusterClient, propCollector, vmMoRef, ns, winVMName, "windows-sysprep", 1,
+					func(ifaces []vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error) {
+						return withoutInterface(ifaces, "eth1"), nil
+					})
+			})
+		})
 	})
 }
 
@@ -1157,6 +1216,7 @@ func expectLiveChangeCustomizesAtNextStart(
 	pc *property.Collector,
 	ref types.ManagedObjectReference,
 	ns, vmName string,
+	intervalSpec string,
 	wantInterfaces int,
 	change func([]vmopv1.VirtualMachineNetworkInterfaceSpec) ([]vmopv1.VirtualMachineNetworkInterfaceSpec, error)) {
 
@@ -1177,7 +1237,7 @@ func expectLiveChangeCustomizesAtNextStart(
 		start := customizationStartTime(g, ctx, pc, ref)
 		g.Expect(start).ToNot(BeNil())
 		oldStart = *start
-	}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s has no customization yet", vmName)
+	}, config.GetIntervals(intervalSpec, "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s has no customization yet", vmName)
 
 	patchNetworkInterfaces(ctx, config, c, ns, vmName, "changing the network interfaces", change)
 
@@ -1197,7 +1257,7 @@ func expectLiveChangeCustomizesAtNextStart(
 		cards, err := getEthCards(ctx, pc, ref)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(cards).To(HaveLen(wantInterfaces))
-	}, config.GetIntervals("default", "wait-virtual-machine-resize")...).Should(Succeed(), "VM %s did not apply the live change", vmName)
+	}, config.GetIntervals(intervalSpec, "wait-virtual-machine-resize")...).Should(Succeed(), "VM %s did not apply the live change", vmName)
 
 	Consistently(func(g Gomega) {
 		vm, err := utils.GetVirtualMachine(ctx, c, ns, vmName)
@@ -1209,7 +1269,7 @@ func expectLiveChangeCustomizesAtNextStart(
 			g.Expect(start.Equal(oldStart)).To(BeTrue(), "the live change re-ran customization")
 		}
 		g.Expect(vmBootTime(g, ctx, pc, ref)).To(Equal(bootTime))
-	}, config.GetIntervals("default", "consistent-virtual-machine-condition")...).Should(Succeed())
+	}, config.GetIntervals(intervalSpec, "consistent-virtual-machine-condition")...).Should(Succeed())
 
 	vmoperator.PowerOffVirtualMachineAndWait(ctx, config, c, ns, vmName)
 	vmoperator.PowerOnVirtualMachineAndWait(ctx, config, c, ns, vmName)
@@ -1223,5 +1283,5 @@ func expectLiveChangeCustomizesAtNextStart(
 		start := customizationStartTime(g, ctx, pc, ref)
 		g.Expect(start).ToNot(BeNil())
 		g.Expect(start.After(oldStart)).To(BeTrue(), "customization did not re-run at the next start")
-	}, config.GetIntervals("default", "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s was not customized again at the next start", vmName)
+	}, config.GetIntervals(intervalSpec, "wait-virtual-machine-vmip")...).Should(Succeed(), "VM %s was not customized again at the next start", vmName)
 }

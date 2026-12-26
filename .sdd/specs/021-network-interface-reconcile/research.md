@@ -484,6 +484,25 @@ Cases that failed on their first run were fixed and rerun individually on the te
 - **Same IP after a re-point on VPC.** A new SubnetPort can hand out the same address, so a different IP is not evidence of replacement. The cases check a new MAC at the same unit number, and a guest report that matches the new adapter.
 - **AC24 versus the implementation.** AC24 and G16 were amended on 2026-12-14 (owner) to say a type change invalidates guest data when the device key or MAC changes, so the old wording no longer applies; the following describes the gap that remains. For a live replacement, vSphere gives the new card a new MAC, so a stale report fails the identity check. When key and MAC are both reused (a pinned MAC), the implementation accepts a stale report until Tools reports again; the persisted invalidation needs the operation record of T017 and R9, which is not built (Q7). The E2E cases check a changed MAC and cannot test the reuse case.
 
+### T034 E2E run on VPC testbed 1959834, 2026-12-16
+
+Controller image `1.9.0-1f48194d0` (branch HEAD at the start of the run; not redeployed). NSX (VPC) topology, Supervisor 10.162.110.15. All five network capabilities were on, so no gated case skipped. Selection: `LABEL_FILTER="smoke || experimental || core-functional"` with the mutability, LinuxPrep network change, unit number, NIC tuning, network interface, Ethernet card, and External network focus. Result: 25 passed, 2 failed, 10 pending (backup-restore and Veeam, not networking), 279 skipped. The `experimental` labels are kept on every case.
+
+**Passed on this testbed**
+
+- Existing mutability cases: add an interface with mutability on, and move an interface to a different subnet.
+- LinuxPrep: re-run customization after an interface is added.
+- Status named after the Ethernet card; pending interface powers off but not on; provider resource of a removed interface deleted after its card is gone; pending status reported immediately.
+- Add and remove without a power cycle; adapter replaced when the type changes; no stale guest data across a powered-off attachment change; adapter of a re-pointed interface replaced.
+- Old attachment kept while a re-pointed network is missing; power-on blocked until restored; suspended VM applies pending changes on resume; explicit adapter type on a hot-added interface.
+- Unit-number backfill and stability cases; NIC tuning kept on each adapter when an interface is added while powered off.
+- External network: mixed interfaces, power cycle, release on delete, and non-privileged user rejected.
+
+**Failed on this testbed (not yet diagnosed)**
+
+- External network interface add and remove (`vm_networking.go:456`). The admission webhook denied the spec patch with "modifying this VM is not allowed until it is upgraded". This matches the fresh-VM rule above, so the test most likely patched before the first reconcile finished. Not confirmed.
+- LinuxPrep "re-customize only at the next start after a live network interface change" (`vm_guestcustomization.go:807`). It timed out after 300s with no customization start time, before any change was made. Guest reporting on this testbed is the first suspect. Not confirmed.
+
 ### Implementation verification on a Supervisor, 2026-11-15
 
 Same vCenter/ESXi 9.2 VDS environment, with the hot-plug capability enabled and VM Operator built from the implementation branch. The VMs used Photon OS 5.0.

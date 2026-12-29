@@ -63,7 +63,7 @@ The [existing platform research](../008-nic-unit-numbers/research.md) reports ex
   - **Credentials.** All three request types carry a required `auth BaseGuestAuthentication` (no `omitempty`). VM Operator holds no guest credentials and never calls guest-operations APIs today, so this is the adoption blocker.
   - **Scope.** Only IP address, gateway, and DNS for one or more NICs. Adapters are selected by MAC in `nicSettingMap` or by PCI order. Windows supports per-NIC DNS; Linux DNS is global.
   - **Requirements.** The VM must be running with `toolsd` available. The documented guests are RHEL 6.8+/7.4+, CentOS 7.4+, SLES 11 SP4/12 SP3+, Ubuntu 16.04+, Windows 7+, and Windows Server 2008 R2+. The recovery page says the procedure tolerates vMotion.
-  - **Not documented.** Whether a reboot is needed; whether NICs omitted from `nicSettingMap` are left untouched; how much `StartGuestNetwork_Task` disrupts other NICs; whether `CustomizeVM_Task` accepts a FlexPrep identity on a powered-off VM; how it interacts with a concurrent `ReconfigVM_Task`; and whether a Cloud-Init-managed guest tolerates it.
+  - **Not documented** (answered by the R13 results below). Whether a reboot is needed; whether NICs omitted from `nicSettingMap` are left untouched; how much `StartGuestNetwork_Task` disrupts other NICs; whether `CustomizeVM_Task` accepts a FlexPrep identity on a powered-off VM; how it interacts with a concurrent `ReconfigVM_Task`; and whether a Cloud-Init-managed guest tolerates it.
   - **Test support.** The pinned vcsim has no `GuestCustomizationManager` handlers, so tests need a provider-level seam or a custom simulator handler.
   - **Sources.** [Flexible customization for running VMs](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-1/administration-sdks-cli-and-tools/introduction-to-the-vcf-programming-guide/the-vsphere-web-services-sdk/virtual-machine-guest-operations/flexible-customization-for-running-virtual-machines.html), [Customizing the guest with a flexible spec](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-1/administration-sdks-cli-and-tools/introduction-to-the-vcf-programming-guide/the-vsphere-web-services-sdk/virtual-machine-guest-operations/flexible-customization-for-running-virtual-machines/customing-the-guest-with-flexible-customization-spec.html), [Restarting the guest network](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-1/administration-sdks-cli-and-tools/introduction-to-the-vcf-programming-guide/the-vsphere-web-services-sdk/virtual-machine-guest-operations/flexible-customization-for-running-virtual-machines/restarting-the-guest-network.html), [Recovering from customization errors](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-1/administration-sdks-cli-and-tools/introduction-to-the-vcf-programming-guide/the-vsphere-web-services-sdk/virtual-machine-guest-operations/flexible-customization-for-running-virtual-machines/recovering-from-guest-customization-errors.html).
 
@@ -510,6 +510,34 @@ Same vCenter/ESXi 9.2 VDS environment, with the hot-plug capability enabled and 
 - Parity (after T011–T014, T023, T032 and again after T020): an existing Cloud-Init VM with one interface kept its adapter key, MAC, IP, and all conditions after the operator was redeployed. The only reconfigure was the routine backup ExtraConfig refresh.
 - G15 (T032), withdrawn rule: with the second customization hash, a LinuxPrep VM customized at first power-on was not customized again after power-off, adding a second interface, and power-on. That rule was withdrawn on 2026-11-28 (spec Q9); with the single hash, the same sequence re-customizes the guest at the next start.
 - G2 (T020): adding an interface on a nonexistent network to a running VM left it running with `VirtualMachineNetworkReady=False`, reason `ProviderPending`, naming the interface. A power-off request succeeded (previously blocked). A power-on request was held for 60 s with `VirtualMachinePowerStateSynced=False`. Removing the interface let the VM power on with its remaining adapter unchanged, and the pending provider resource was deleted. Before T022, each requeued pass emitted an `UpdateFailure` Event; T022 removes that.
+
+### R13 / Q10: guest network after a NIC change, 2026-12-28 to 2026-12-29
+
+Environment: vCenter 9.2.0 build 26064816 (API 9.1.2.0), VDS portgroups, VMXNET3 only. Guests: Ubuntu 24.04, AlmaLinux 9.9, Photon OS 5.0 and Windows Server 2022. Probe VMs are not managed by VM Operator. Most cases ran once.
+
+**`CustomizeGuest_Task` on a running guest**
+
+- **Guests.** Works on Ubuntu and AlmaLinux for add, remove and edit, without a reboot. Always follow it with `StartGuestNetwork_Task`: AlmaLinux, and Ubuntu with cloud-init active, apply the address only then. Photon is rejected as an unsupported distribution.
+- **Windows.** The first call works and every later one fails with `CustomizationAcquireLock`, with VMware Tools 10.3.10 and 13.2.0. The script vCenter runs in the guest marks its lock file read-only and then deletes it with `Remove-Item` without `-Force`, which fails. `AbortCustomization_Task` times out and a reboot does not clear the lock. After deleting the file by hand, calls worked for remove, add, edit and after a reboot.
+- **Credentials.** User name and password only were tried; Linux needs root. No form that avoids per-VM guest secrets was found, but other `GuestAuthentication` forms were not tested.
+- **`nicSettingMap`.** It must list every NIC; a partial map fails with `NicSettingMismatch`. Order does not matter when MACs are given.
+- **Disruption.** The longest gap in the existing NIC's traffic was 0.4 s on Ubuntu (3.3 s once on a busy host), 0.6 s on AlmaLinux and about 3.6 s on Windows. On Linux each call also changes `/etc/machine-id` and rebinds every NIC's driver, which destroys a macvlan stacked on a NIC.
+- **Concurrency.** Of two calls at once, one succeeds and the other times out after 65 to 73 s. A ReconfigVM during a call succeeded once and once caused `GuestOperationsUnavailable`, which is transient.
+
+**FlexPrep with `CustomizeVM_Task` on a powered-off VM**
+
+- It is accepted, needs no guest credentials, and applied the settings at the next power-on on Ubuntu (one round), AlmaLinux and Windows (two rounds each: after a hot-add, and after a removal with a new address). The Windows lock problem does not occur. Hostname, and the machine-id (AlmaLinux) or MachineGuid (Windows), did not change.
+- A guest with cloud-init installed can silently hand LinuxPrep to cloud-init (seen on AlmaLinux with its shipped `disable_vmware_customization: false`). FlexPrep was not tested in that setup.
+
+**Cloud-Init hotplug, no guest credentials**
+
+- With cloud-init 25.2 or later and its hotplug socket enabled, a hot-add is configured from the `guestinfo` metadata within seconds. Ubuntu 24.04 (26.2) works as shipped. AlmaLinux 9.9 (24.4) has no hook. Photon needs a newer package, the socket enabled, and a networkd reload.
+- Metadata may be written before the add, in the same ReconfigVM, or right after it. The hook retries for about 19 s; metadata written 30 s later was missed, and a reboot with the same instance ID did not repair it. Remove+Add with a new MAC plus metadata in one ReconfigVM also works.
+- An Edit of an existing NIC and a hot-remove raise no hook, so new metadata is ignored until the next hot-add.
+
+**Recommendation for Q10 (owner decision pending).** Do not run `CustomizeGuest_Task` automatically: it needs root or Administrator secrets, has side effects beyond the network, and is broken on Windows after the first call. For running VMs, rely on Cloud-Init hotplug. When the MAC is known, send the metadata and the NIC change in one ReconfigVM. For LinuxPrep and Sysprep VMs, G15 stands; FlexPrep at the next start is a lighter alternative that keeps the guest's identity.
+
+Not covered: NSX and VPC, SR-IOV, IPv6, and guests other than those listed.
 
 ## Draft decisions
 
